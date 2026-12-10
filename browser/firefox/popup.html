@@ -33,9 +33,12 @@
   </section>
   <section id="settings" class="panel">
     <label class="switch-row"><span><b>Intercept browser downloads</b><small>Cancel new browser downloads and send them to qtIDM.</small></span><input id="interceptDownloads" type="checkbox"><i></i></label>
+    <label class="switch-row"><span><b>Capture downloads the browser already started</b><small>Fallback only: cancels the browser entry and sends it to qtIDM. This is not direct interception.</small></span><input id="captureAfterStart" type="checkbox"><i></i></label>
     <label class="switch-row"><span><b>Capture page media</b><small>Detect HLS, DASH, direct video, and direct audio.</small></span><input id="captureMedia" type="checkbox"><i></i></label>
     <label for="excludedHosts">Excluded hosts</label>
     <textarea id="excludedHosts" rows="3" placeholder="example.com&#10;*.internal.example"></textarea>
+    <label for="excludedPatterns">Excluded URL patterns</label>
+    <textarea id="excludedPatterns" rows="2" placeholder="example.com/files/*&#10;https://cdn.example.com/private/*"></textarea>
     <label for="excludedExtensions">Excluded file extensions</label>
     <textarea id="excludedExtensions" rows="2" placeholder="pdf, jpg, png"></textarea>
     <label for="includedExtensions">Only intercept extensions</label>

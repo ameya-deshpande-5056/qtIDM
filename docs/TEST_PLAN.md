@@ -37,6 +37,15 @@
   - Discover dynamic `href`, `src`, and `srcset` resources.
   - Fall back to static fetching when the renderer fails.
 
+- `browser_interception` (Node VM harness, both extensions)
+  - Stop a download-link click before the browser makes a request; keep ordinary page links untouched.
+  - Forward a click intent to the native host without touching the download manager.
+  - Firefox: cancel a `Content-Disposition: attachment` response and forward it; assert that no download item was created.
+  - Firefox: replay a refused pre-download request into the browser and do not cancel the replay.
+  - Ignore `onCreated` while the opt-in fallback is off (default).
+  - Intercept exactly once at launch, after a restart, and for duplicate events in one task.
+  - Clean up Chrome and Firefox items with their own correct call sequences.
+
 - `qtIDM_chrome_extension_e2e_tests`
   - Load the MV3 extension into Chrome for Testing or Chromium.
   - Trigger and intercept a real browser download.
@@ -80,6 +89,19 @@
 
 - `qtIDM_browser_interception_tests`
   - Exercise Chrome and Firefox content bridge and background orchestration in Node VM harnesses.
+  - Forward a new download once, then cancel and erase the browser item before qtIDM is asked.
+  - Ignore the download history that Chrome replays through `downloads.onCreated` at launch.
+  - Ignore items from a previous browser run after `storage.session` is cleared, and still intercept a new download.
+  - Ignore a redelivered event after a worker restart, and collapse duplicate events queued in one task.
+  - Give a refused download back to the browser without intercepting the replay.
+  - Leave the browser download untouched when the native host is unavailable.
+  - Leave excluded hosts and excluded URL patterns to the browser, and ignore unsupported schemes.
+  - Ignore a restored record that still carries its stop reason (`error`), even when `state` is absent.
+  - Chrome regression: replayed download records after a browser restart never reach qtIDM, and a new download does.
+  - Firefox: erase a cancelled entry again while `downloads.search` still reports it, and never call `removeFile()`.
+  - Ignore a restored record that still carries its stop reason (`error`), even when `state` is absent.
+  - Chrome regression: replayed download records after a restart never reach qtIDM, and a new download does.
+  - Firefox: erase a cancelled entry again while `downloads.search` still reports it, and never call `removeFile()`.
   - Verify `blob:` / `URL.createObjectURL` interception, open/closed/Declarative Shadow DOM traversal and strict-CSP fallback, React/Vue/Preact/Svelte/Angular component state sniffing, cross-origin iframe `postMessage` bridging and frame-scoped blob refresh, and ServiceWorker `ReadableStream` chunk pulling.
 
 - `qtIDM_automation_tests`

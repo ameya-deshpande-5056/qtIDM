@@ -157,8 +157,10 @@ async function refresh() {
 async function loadSettings() {
   const response = await api.runtime.sendMessage({ type: "getSettings" });
   $("#interceptDownloads").checked = response.settings.interceptDownloads;
+  $("#captureAfterStart").checked = !!response.settings.captureAfterStart;
   $("#captureMedia").checked = response.settings.captureMedia;
   $("#excludedHosts").value = response.settings.excludedHosts || "";
+  $("#excludedPatterns").value = response.settings.excludedPatterns || "";
   $("#excludedExtensions").value = response.settings.excludedExtensions || "";
   $("#includedExtensions").value = response.settings.includedExtensions || "";
   $("#minDownloadBytes").value = response.settings.minDownloadBytes || 0;
@@ -171,8 +173,10 @@ async function saveSettings() {
     type: "saveSettings",
     settings: {
       interceptDownloads: $("#interceptDownloads").checked,
+      captureAfterStart: $("#captureAfterStart").checked,
       captureMedia: $("#captureMedia").checked,
       excludedHosts: $("#excludedHosts").value,
+      excludedPatterns: $("#excludedPatterns").value,
       excludedExtensions: $("#excludedExtensions").value,
       includedExtensions: $("#includedExtensions").value,
       minDownloadBytes: Number($("#minDownloadBytes").value) || 0,
@@ -223,6 +227,7 @@ $("#sendManual").addEventListener("click", async () => {
   notice(result?.ok ? `${urls.length} URL${urls.length === 1 ? "" : "s"} sent to qtIDM.` : (result?.message || "Could not contact qtIDM."), !result?.ok);
 });
 $("#interceptDownloads").addEventListener("change", saveSettings);
+$("#captureAfterStart").addEventListener("change", saveSettings);
 $("#captureMedia").addEventListener("change", saveSettings);
 $("#pauseInterception").addEventListener("change", saveSettings);
 $("#bypassWhenModifier").addEventListener("change", saveSettings);

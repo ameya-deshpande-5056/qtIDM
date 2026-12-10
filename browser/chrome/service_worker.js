@@ -1,4 +1,8 @@
 const hostName = "io.qtidm.native";
+// Native messaging protocol version. Bump it whenever a message shape changes
+// in a way the native host must understand; the host rejects unknown versions
+// instead of silently misreading a request.
+const PROTOCOL_VERSION = 2;
 const mediaKey = (tabId) => `qtidm-media-${tabId}`;
 const settingsKey = "qtidm-settings";
 const captureStorage = chrome.storage.session || chrome.storage.local;
@@ -7,28 +11,211 @@ const requestHeadersByUrl = new Map();
 const responseFilenamesByUrl = new Map();
 const mediaWriteQueues = new Map();
 const modifierByTab = new Map();
-const restoredDownloads = new Map();
 let nativePort = null;
 let nativeSequence = 0;
 let swStreamSequence = 0;
 const nativePending = new Map();
 const defaultSettings = {
   interceptDownloads: true,
+  // Route a GET navigation that ends in a file type through the extension
+  // before any response exists, so the browser never creates the download.
+  interceptNavigations: true,
   captureMedia: true,
   excludedHosts: "",
+  excludedPatterns: "",
   excludedExtensions: "",
   includedExtensions: "",
   minDownloadBytes: 0,
   pauseInterception: false,
-  bypassWhenModifier: true
+  bypassWhenModifier: true,
+  // Chrome cannot stop a server-driven download before it registers it, so that
+  // case is left to the browser unless the user opts in to the post-start
+  // fallback. This is off by default because cancelling a browser download is
+  // not direct interception.
+  captureAfterStart: false
 };
+
+// ---------------------------------------------------------------------------
+// Download interception state.
+//
+// Chrome always creates a DownloadItem before an extension can observe it.
+// Manifest V3 has no "onBeforeDownload" hook, and blocking webRequest is
+// reserved for policy-installed extensions, so chrome.downloads.onCreated is
+// the earliest supported observation point for this browser.
+//
+// Two properties of that event make a naive listener unsafe:
+//   * Chrome replays already recorded downloads through onCreated when the
+//     browser launches, including items whose state is "complete" or
+//     "interrupted" (chromium issue 451089037). Those are not new downloads.
+//   * The MV3 worker is stopped when idle, so anything held only in memory is
+//     lost and one event can be handled twice.
+//
+// Every decision below therefore uses bounded, persisted state held in
+// chrome.storage.session, which Chrome clears when the browser exits. That is
+// what scopes the gate to one browser session and makes restarts safe.
+// ---------------------------------------------------------------------------
+const sessionStorage = chrome.storage.session || chrome.storage.local;
+const SESSION_KEY = "qtidm-session";
+const SEEN_KEY = "qtidm-seen";
+const OWN_KEY = "qtidm-own";
+const PENDING_KEY = "qtidm-pending";
+const MAX_SEEN_IDS = 500;
+const MAX_OWN_ENTRIES = 200;
+const OWN_URL_TTL_MS = 120000;
+const PENDING_TTL_MS = 120000;
+// A download that started before the browser session began was restored from
+// history, not started by the user now. The margin absorbs clock granularity.
+const HISTORY_MARGIN_MS = 2000;
+
+let sessionInfo = null;
+let stateLoaded = false;
+let stateLoadPromise = null;
+const seenIds = new Set();
+const ownIds = new Set();
+const ownUrls = new Map();
+const pendingUrls = new Map();
+// Synchronous claim for an event that is still being decided. Two events for
+// one download can be queued in the same task, and both would otherwise pass
+// the asynchronous gate before either of them marks the download as handled.
+const reservations = new Set();
+
+function downloadKey(url) {
+  try {
+    const parsed = new URL(String(url));
+    parsed.hash = "";
+    return parsed.href;
+  } catch (_) {
+    return String(url || "");
+  }
+}
+
+async function loadState() {
+  if (stateLoaded) return;
+  if (!stateLoadPromise) {
+    stateLoadPromise = (async () => {
+      const stored = await sessionStorage.get([SESSION_KEY, SEEN_KEY, OWN_KEY, PENDING_KEY]);
+      const now = Date.now();
+      let info = stored[SESSION_KEY];
+      if (!info || typeof info.startedAt !== "number") {
+        info = { id: `${now.toString(36)}-${Math.random().toString(36).slice(2, 10)}`, startedAt: now };
+        await sessionStorage.set({ [SESSION_KEY]: info });
+      }
+      sessionInfo = info;
+      for (const id of stored[SEEN_KEY] || []) seenIds.add(Number(id));
+      const own = stored[OWN_KEY] || {};
+      for (const id of own.ids || []) ownIds.add(Number(id));
+      for (const [key, expiresAt] of Object.entries(own.urls || {})) {
+        if (Number(expiresAt) > now) ownUrls.set(key, Number(expiresAt));
+      }
+      for (const [key, expiresAt] of Object.entries(stored[PENDING_KEY] || {})) {
+        if (Number(expiresAt) > now) pendingUrls.set(key, Number(expiresAt));
+      }
+      stateLoaded = true;
+    })();
+    stateLoadPromise.catch(() => { stateLoadPromise = null; });
+  }
+  return stateLoadPromise;
+}
+
+function pruneSet(values, limit) {
+  while (values.size > limit) values.delete(values.values().next().value);
+}
+
+async function persistSeen() {
+  pruneSet(seenIds, MAX_SEEN_IDS);
+  try { await sessionStorage.set({ [SEEN_KEY]: [...seenIds] }); } catch (_) {}
+}
+
+async function persistOwn() {
+  const now = Date.now();
+  for (const [key, expiresAt] of ownUrls) if (expiresAt <= now) ownUrls.delete(key);
+  pruneSet(ownIds, MAX_OWN_ENTRIES);
+  while (ownUrls.size > MAX_OWN_ENTRIES) ownUrls.delete(ownUrls.keys().next().value);
+  try {
+    await sessionStorage.set({ [OWN_KEY]: { ids: [...ownIds], urls: Object.fromEntries(ownUrls) } });
+  } catch (_) {}
+}
+
+async function persistPending() {
+  const now = Date.now();
+  for (const [key, expiresAt] of pendingUrls) if (expiresAt <= now) pendingUrls.delete(key);
+  try { await sessionStorage.set({ [PENDING_KEY]: Object.fromEntries(pendingUrls) }); } catch (_) {}
+}
+
+// Runs on install and on every update. A new extension run must not inherit the
+// decisions of the previous one, so every replay guard, give-back marker and
+// cache is dropped, and the navigation rules are rebuilt from the stored
+// settings. Only the settings themselves are kept.
+async function clearExtensionState() {
+  stateLoaded = false;
+  stateLoadPromise = null;
+  sessionInfo = null;
+  seenIds.clear();
+  ownIds.clear();
+  ownUrls.clear();
+  pendingUrls.clear();
+  reservations.clear();
+  requestHeadersById.clear();
+  requestHeadersByUrl.clear();
+  responseFilenamesByUrl.clear();
+  mediaWriteQueues.clear();
+  modifierByTab.clear();
+  navAllowRules.clear();
+  navAllowLoaded = false;
+  try {
+    await sessionStorage.remove([SESSION_KEY, SEEN_KEY, OWN_KEY, PENDING_KEY, NAV_ALLOW_KEY]);
+  } catch (_) {}
+  await syncNavigationRules().catch(() => {});
+}
+
+// Returns an empty string when the item is a new download this browser session
+// should consider, or a reason string when the item must be left to the browser.
+async function downloadGateReason(item) {
+  if (!item || typeof item.id !== "number") return "invalid-item";
+  const url = item.finalUrl || item.url || "";
+  if (!/^https?:/i.test(url)) return "unsupported-scheme";
+  // Downloads that this extension created itself (a restore after a refused
+  // request) must never be intercepted again, or every failure would loop.
+  if (item.byExtensionId && item.byExtensionId === chrome.runtime.id) return "own-download";
+  // A restored item arrives with its recorded state. Anything that is not in
+  // progress cannot be a new request: completed and cancelled downloads are
+  // final, and an interrupted one belongs to the browser.
+  if (typeof item.state === "string" && item.state !== "in_progress") return "not-in-progress";
+  // A persisted row also keeps the reason it stopped. Chrome stores a cancelled
+  // download as interrupted with error USER_CANCELED, while a download that is
+  // starting now has no error yet. This is a second, independent signal.
+  if (typeof item.error === "string" && item.error) return "restored-error";
+  await loadState();
+  if (ownIds.has(item.id)) return "own-download";
+  const key = downloadKey(url);
+  const ownUntil = ownUrls.get(key);
+  if (ownUntil) {
+    if (ownUntil > Date.now()) return "own-restore";
+    ownUrls.delete(key);
+  }
+  if (seenIds.has(item.id)) return "already-handled";
+  const startTime = Number(item.startTime);
+  if (Number.isFinite(startTime) && startTime > 0
+      && startTime < sessionInfo.startedAt - HISTORY_MARGIN_MS) {
+    return "historical";
+  }
+  const pendingUntil = pendingUrls.get(key);
+  if (pendingUntil && pendingUntil > Date.now()) return "duplicate";
+  return "";
+}
+
+async function rememberHandled(item) {
+  await loadState();
+  seenIds.add(item.id);
+  await persistSeen();
+}
 
 function nativeRequest(message) {
   // Keeping a port open lets the host retain its D-Bus session and avoids a
   // process launch for every download.  The fallback keeps the module usable
   // in harnesses and browsers that only expose one-shot native messaging.
   if (typeof chrome.runtime.connectNative !== "function") {
-    return chrome.runtime.sendNativeMessage(hostName, message);
+    return chrome.runtime.sendNativeMessage(hostName, { protocol: PROTOCOL_VERSION, ...message });
   }
   if (!nativePort) {
     nativePort = chrome.runtime.connectNative(hostName);
@@ -48,7 +235,7 @@ function nativeRequest(message) {
   return new Promise((resolve, reject) => {
     const id = ++nativeSequence;
     nativePending.set(id, { resolve, reject });
-    try { nativePort.postMessage({ ...message, id }); }
+    try { nativePort.postMessage({ protocol: PROTOCOL_VERSION, ...message, id }); }
     catch (error) { nativePending.delete(id); reject(error); }
   });
 }
@@ -59,6 +246,30 @@ async function settings() {
 
 function splitRules(value) {
   return String(value || "").split(/[\s,;]+/).map((item) => item.trim().toLowerCase()).filter(Boolean);
+}
+
+function splitLines(value) {
+  return String(value || "").split(/\r?\n+/).map((item) => item.trim().toLowerCase()).filter(Boolean);
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Wildcard URL patterns: "*" matches any run of characters and a bare host/path
+// such as "example.com/files/*" also matches every scheme.
+function matchesUrlPattern(url, patterns) {
+  const target = String(url || "").toLowerCase();
+  return splitLines(patterns).some((rule) => {
+    if (!rule) return false;
+    const pattern = rule.includes("://") ? rule : `*://${rule}`;
+    const source = pattern.split("*").map(escapeRegExp).join(".*");
+    try {
+      return new RegExp(`^${source}$`).test(target);
+    } catch (_) {
+      return false;
+    }
+  });
 }
 
 function isExcluded(url, value) {
@@ -79,7 +290,8 @@ function isExcluded(url, value) {
     });
     const extension = pathnameForExt.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] || "";
     return Boolean(hostMatch || (extension && splitRules(value.excludedExtensions)
-      .map((item) => item.replace(/^\./, "")).includes(extension)));
+      .map((item) => item.replace(/^\./, "")).includes(extension))
+      || matchesUrlPattern(url, value.excludedPatterns));
   } catch (_) {
     return false;
   }
@@ -104,17 +316,6 @@ function shouldIntercept(item, value) {
   if (included.length && (!extension || !included.includes(extension))) return false;
   const total = Number(item.totalBytes ?? item.fileSize ?? -1);
   return !(Number(value.minDownloadBytes) > 0 && total >= 0 && total < Number(value.minDownloadBytes));
-}
-
-function markRestoredDownload(url) {
-  restoredDownloads.set(url, Date.now() + 10000);
-}
-
-function consumeRestoredDownload(url) {
-  const expiresAt = restoredDownloads.get(url);
-  if (!expiresAt) return false;
-  restoredDownloads.delete(url);
-  return expiresAt >= Date.now();
 }
 
 function forwardedRequestHeaders(details) {
@@ -525,7 +726,11 @@ function mediaSuggestedFilename(item, tab) {
   return ext ? `media.${ext}` : "";
 }
 
-chrome.runtime.onInstalled.addListener(() => {
+chrome.runtime.onInstalled.addListener(async () => {
+  // Clear all in-memory and persistent state on install/update so that no
+  // historical or previously-cancelled download is ever reprocessed after the
+  // extension starts again.
+  await clearExtensionState();
   chrome.contextMenus.removeAll(() => {
   chrome.contextMenus.create({
     id: "qtidm-link",
@@ -825,10 +1030,18 @@ async function makeDownloadEntry(url, tab, referrer = "", capturedHeaders = {}, 
   };
 }
 
-async function sendToHost(url, tab, referrer = "", capturedHeaders = {}, mediaTypeHint = "", suggestedFilename = "", method = "", body = "", initialUrl = "", mimeType = "") {
-  const response = await nativeRequest({
-    downloads: [await makeDownloadEntry(url, tab, referrer, capturedHeaders, mediaTypeHint, suggestedFilename, method, body, initialUrl, mimeType)]
-  });
+async function sendToHost(url, tab, referrer = "", capturedHeaders = {}, mediaTypeHint = "", suggestedFilename = "", method = "", body = "", initialUrl = "", mimeType = "", requestId = "") {
+  const entry = await makeDownloadEntry(url, tab, referrer, capturedHeaders, mediaTypeHint, suggestedFilename, method, body, initialUrl, mimeType);
+  // The request identifier lets the native host recognise a request that it
+  // already applied, for example when the worker died before the reply arrived
+  // and the browser delivered the event again.
+  if (requestId) entry.requestId = requestId;
+  const response = await nativeRequest({ requestId: requestId || undefined, downloads: [entry] });
+  if (response && response.ok && response.duplicate === true) return;
+  if (response && response.ok && response.accepted === false) {
+    // The host answered, so this is a refusal from qtIDM, not a lost reply.
+    throw new Error(response.message || "qtIDM did not accept the download request. It may have been cancelled, or another request was open.");
+  }
   if (!response || !response.ok || response.accepted !== true) {
     throw new Error(response && response.message ? response.message : "The qtIDM native host did not acknowledge the request.");
   }
@@ -932,6 +1145,239 @@ async function pullServiceWorkerStream(tabId, url, suggestedFilename = "", frame
   }
 }
 
+// A download intent taken from a page click. The content script stopped the
+// click before the browser could act, so this is the only place the download
+// exists. If qtIDM declines for any reason the download is replayed in the
+// browser, which is the defined fallback.
+async function handleDownloadIntent(message, sender, sendResponse) {
+  const url = typeof message.url === "string" ? message.url.trim() : "";
+  if (!/^https?:/i.test(url)) {
+    sendResponse({ ok: false, message: "Only HTTP and HTTPS downloads can be sent to qtIDM." });
+    return;
+  }
+  const tab = sender?.tab || null;
+  const value = await settings();
+  const allowed = value.interceptDownloads && !value.pauseInterception && !isExcluded(url, value);
+  if (!allowed) {
+    await restoreBrowserDownload({ id: -1, url }, {}).catch(() => {});
+    sendResponse({ ok: true, fallback: "excluded" });
+    return;
+  }
+  try {
+    // Start qtIDM first: the click is already stopped, so the replay below is
+    // the only way back to the browser.
+    await prepareBrowserDownload(url);
+    await sendToHost(url, tab, firstHttpUrl(sender?.url, tab?.url), {}, "", String(message.filename || ""), "", "", "", "");
+    sendResponse({ ok: true });
+  } catch (error) {
+    await restoreBrowserDownload({ id: -1, url }, {}).catch(() => {});
+    showError(error.message);
+    sendResponse({ ok: false, fallback: "browser", message: error.message });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Navigation routing through declarativeNetRequest.
+//
+// A click is not the only way a download starts. `window.location = "…zip"`, a
+// GET form submit, a `target="_blank"` navigation and a server redirect into a
+// file all reach the browser download service without a click, so the content
+// script never sees them. Manifest V3 keeps one hook that runs before any
+// response exists: a declarativeNetRequest redirect of the navigation request
+// itself to an extension page. That page hands the URL to qtIDM over native
+// messaging. Because the browser never receives the attachment response, it
+// never creates a DownloadItem and never writes a history row. Nothing in the
+// chrome.downloads namespace takes part in this path.
+//
+// The decision is taken from the URL pattern alone: this hook cannot test
+// Content-Disposition, MIME type or the size. It covers GET navigations only,
+// because a POST body cannot be reproduced through a redirect.
+// ---------------------------------------------------------------------------
+const NAV_REDIRECT_RULE_ID = 5001;
+// Chrome compiles every `regexFilter` with RE2 and skips a rule whose compiled
+// expression needs more than 2KB of memory. One rule that lists every file type
+// is therefore too big, so the types are split over several rules. Each rule
+// covers a short list and stays far below the limit.
+const NAV_REDIRECT_RULE_LIMIT = 60;
+const NAV_EXTENSIONS_PER_RULE = 8;
+const NAV_ALLOW_RULE_BASE = 6000;
+const NAV_ALLOW_RULE_LIMIT = 500;
+const NAV_ALLOW_KEY = "qtidm-nav-allow";
+const NAV_ALLOW_TTL_MS = 120000;
+// Types that a navigation turns into a browser download. Audio, video, images
+// and web pages are left alone: a navigation to those means "view", not
+// "save", so routing them would break the page.
+const DEFAULT_NAV_EXTENSIONS = [
+  "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "lz", "lzma", "cab",
+  "iso", "img", "vhd", "vmdk", "wim", "dmg", "pkg", "deb", "rpm", "apk", "jar",
+  "exe", "msi", "msix", "appimage", "snap", "flatpak", "torrent",
+  "pdf", "epub", "mobi", "azw3", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+  "odt", "ods", "odp", "csv", "bin", "dat"
+];
+
+const navAllowRules = new Map();
+let navAllowLoaded = false;
+
+function navigationExtensions(value) {
+  const included = splitRules(value.includedExtensions).map((item) => item.replace(/^\./, ""));
+  const excluded = new Set(splitRules(value.excludedExtensions).map((item) => item.replace(/^\./, "")));
+  return (included.length ? included : DEFAULT_NAV_EXTENSIONS)
+    .filter((ext) => /^[a-z0-9]{1,16}$/i.test(ext) && !excluded.has(ext));
+}
+
+// One redirect rule per group of file types. The ids start at
+// NAV_REDIRECT_RULE_ID and are contiguous, so a sync can remove the whole range.
+function navigationRules(value) {
+  const extensions = navigationExtensions(value);
+  if (!extensions.length) return [];
+  const hosts = splitRules(value.excludedHosts)
+    .map((rule) => rule.replace(/^\*\./, "").replace(/^\.+|\.+$/g, ""))
+    .filter((host) => /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i.test(host));
+  const substitution = `${chrome.runtime.getURL("handoff.html")}?src=\\0`;
+  const rules = [];
+  for (let start = 0; start < extensions.length && rules.length < NAV_REDIRECT_RULE_LIMIT; start += NAV_EXTENSIONS_PER_RULE) {
+    const group = extensions.slice(start, start + NAV_EXTENSIONS_PER_RULE);
+    const condition = {
+      regexFilter: `^https?://[^?#]+\\.(?:${group.join("|")})(?:[?#]|$)`,
+      isUrlFilterCaseSensitive: false,
+      resourceTypes: ["main_frame", "sub_frame"],
+      requestMethods: ["get"]
+    };
+    if (hosts.length) condition.excludedRequestDomains = hosts;
+    rules.push({
+      id: NAV_REDIRECT_RULE_ID + rules.length,
+      priority: 1,
+      action: {
+        type: "redirect",
+        redirect: { regexSubstitution: substitution }
+      },
+      condition
+    });
+  }
+  return rules;
+}
+
+async function persistNavAllow() {
+  try {
+    await sessionStorage.set({ [NAV_ALLOW_KEY]: Object.fromEntries(navAllowRules) });
+  } catch (_) {}
+}
+
+async function ensureNavAllowLoaded() {
+  if (navAllowLoaded) return;
+  navAllowLoaded = true;
+  try {
+    const stored = (await sessionStorage.get(NAV_ALLOW_KEY))[NAV_ALLOW_KEY] || {};
+    const now = Date.now();
+    for (const [id, entry] of Object.entries(stored)) {
+      if (entry && Number(entry.expiresAt) > now) navAllowRules.set(Number(id), entry);
+    }
+  } catch (_) {}
+}
+
+// Rebuild the redirect rule from the current settings. Session rules survive a
+// worker restart inside one browser run and are dropped when the browser exits,
+// so this runs at worker start, on install and on every settings change.
+async function syncNavigationRules() {
+  const dnr = chrome.declarativeNetRequest;
+  if (!dnr || typeof dnr.updateSessionRules !== "function") return false;
+  await ensureNavAllowLoaded();
+  const value = await settings();
+  const wanted = (value.interceptDownloads && value.interceptNavigations !== false && !value.pauseInterception)
+    ? navigationRules(value)
+    : [];
+  const now = Date.now();
+  const expired = [];
+  for (const [id, entry] of navAllowRules) {
+    if (!entry || Number(entry.expiresAt) <= now) expired.push(id);
+  }
+  for (const id of expired) navAllowRules.delete(id);
+  await persistNavAllow();
+  // Remove the whole redirect range first: a saved settings change can need
+  // fewer rules than the previous run, and the leftover ids must go.
+  const removeRuleIds = [];
+  for (let offset = 0; offset < NAV_REDIRECT_RULE_LIMIT; offset += 1) {
+    removeRuleIds.push(NAV_REDIRECT_RULE_ID + offset);
+  }
+  try {
+    await dnr.updateSessionRules({
+      removeRuleIds: [...removeRuleIds, ...expired],
+      addRules: wanted
+    });
+    return true;
+  } catch (error) {
+    console.error(`qtIDM: cannot update navigation rules: ${error.message}`);
+    return false;
+  }
+}
+
+// Let one URL reach the browser after qtIDM declined it. A higher-priority
+// allow rule wins over the redirect rule for that exact URL, which stops a
+// give-back navigation from being routed a second time.
+async function allowNavigation(url) {
+  const dnr = chrome.declarativeNetRequest;
+  if (!dnr || typeof dnr.updateSessionRules !== "function") return false;
+  if (typeof url !== "string" || !/^https?:/i.test(url) || url.length > 2000) return false;
+  await ensureNavAllowLoaded();
+  let id = NAV_ALLOW_RULE_BASE;
+  while (navAllowRules.has(id) && id < NAV_ALLOW_RULE_BASE + NAV_ALLOW_RULE_LIMIT) id += 1;
+  if (id >= NAV_ALLOW_RULE_BASE + NAV_ALLOW_RULE_LIMIT) {
+    id = navAllowRules.keys().next().value;
+    navAllowRules.delete(id);
+  }
+  try {
+    await dnr.updateSessionRules({
+      removeRuleIds: [id],
+      addRules: [{
+        id,
+        priority: 100,
+        action: { type: "allow" },
+        condition: { urlFilter: `|${url}|`, resourceTypes: ["main_frame", "sub_frame"] }
+      }]
+    });
+  } catch (error) {
+    console.error(`qtIDM: cannot allow ${url}: ${error.message}`);
+    return false;
+  }
+  navAllowRules.set(id, { url, expiresAt: Date.now() + NAV_ALLOW_TTL_MS });
+  await persistNavAllow();
+  return true;
+}
+
+// A navigation the redirect rule stopped. The browser request never completed,
+// so this message is the only place the download exists; a refusal gives the
+// URL back to the browser through an allow rule.
+async function handleNavigationIntent(message, sender, sendResponse) {
+  const url = typeof message.url === "string" ? message.url.trim() : "";
+  if (!/^https?:/i.test(url)) {
+    sendResponse({ ok: false, handled: false, message: "Only HTTP and HTTPS navigations can be routed to qtIDM." });
+    return;
+  }
+  const tabId = sender?.tab?.id;
+  const value = await settings();
+  const bypass = value.bypassWhenModifier && typeof tabId === "number" && modifierByTab.get(tabId);
+  const allowed = value.interceptDownloads && value.interceptNavigations !== false
+    && !value.pauseInterception && !bypass && !isExcluded(url, value);
+  if (!allowed) {
+    await allowNavigation(url);
+    sendResponse({ ok: true, handled: false, reason: bypass ? "bypass" : "excluded" });
+    return;
+  }
+  try {
+    // Start qtIDM before answering, so a failed handoff keeps the URL in the
+    // browser instead of losing it.
+    await prepareBrowserDownload(url);
+    const request = recentRequestInfo(url);
+    const referrer = firstHttpUrl(request.headers?.Referer, request.headers?.referer);
+    await sendToHost(url, null, referrer, {}, "", "", "", "", "", "");
+    sendResponse({ ok: true, handled: true });
+  } catch (error) {
+    await allowNavigation(url);
+    showError(error.message);
+    sendResponse({ ok: false, handled: false, message: error.message });
+  }
+}
+
 async function sendBatchToHost(urls, tab, referrer = "") {
   const uniqueUrls = [...new Set((urls || []).filter((url) => /^(?:https?|ftp):/i.test(url)))].slice(0, 100);
   if (!uniqueUrls.length) {
@@ -991,19 +1437,74 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   }
 });
 
+// Remove the browser's own record of a download qtIDM has taken over.
+// removeFile() must run before erase(): once the item is erased the browser no
+// longer knows it and the file call fails.
+async function eraseBrowserEntry(id) {
+  await chrome.downloads.removeFile(id).catch(() => {});
+  await chrome.downloads.erase({ id }).catch(() => {});
+}
+
+// Give a download back to the browser when qtIDM refused it or the native host
+// failed. The marker is persisted before the new item exists, because creating
+// it fires onCreated and that event may reach a restarted worker.
+async function restoreBrowserDownload(item, request) {
+  const url = item.url || item.finalUrl || "";
+  if (!/^https?:/i.test(url)) return undefined;
+  await loadState();
+  // Mark both the original and the final URL: the replayed item starts at the
+  // original address and only gains finalUrl after its own redirects, so one
+  // key alone would let the replay through the gate and loop.
+  const keys = new Set([downloadKey(url), downloadKey(item.url || url), downloadKey(item.finalUrl || url)]);
+  const expiresAt = Date.now() + OWN_URL_TTL_MS;
+  for (const key of keys) ownUrls.set(key, expiresAt);
+  if (typeof item.id === "number" && item.id > 0) ownIds.add(item.id);
+  await persistOwn();
+  const options = { url, saveAs: false };
+  if (request?.method === "POST" && request.body) {
+    options.method = "POST";
+    options.body = request.body;
+  }
+  try {
+    const restoredId = await chrome.downloads.download(options);
+    if (typeof restoredId === "number") {
+      ownIds.add(restoredId);
+      await persistOwn();
+    }
+    return restoredId;
+  } catch (error) {
+    for (const key of keys) ownUrls.delete(key);
+    await persistOwn();
+    throw error;
+  }
+}
+
 async function redirectBrowserDownload(item, url) {
-  let paused = false;
-  let removed = false;
+  await loadState();
   const request = recentRequestInfo(url);
   const initialUrl = (item.url && item.url !== url) ? item.url : "";
+  // Ask the native host to start qtIDM before the browser download is
+  // destroyed. When qtIDM cannot start, the browser keeps its own download, so
+  // a missing integration never loses a file.
+  const prepared = await prepareBrowserDownload(url);
+  // Cancel, never pause. A paused item is durable: Chrome restores it on the
+  // next launch and reports it through onCreated again, which is how suppressed
+  // downloads returned as fresh prompts. A cancelled item stays cancelled.
+  let cancelled = false;
   try {
-    await chrome.downloads.pause(item.id);
-    paused = true;
+    await chrome.downloads.cancel(item.id);
+    cancelled = true;
   } catch (_) {
-    // Very small downloads can finish before the pause request reaches Chrome.
+    // A very small download can finish before the cancel request arrives.
   }
+  // Erase the history record straight away. cancel() alone leaves a cancelled
+  // entry behind, and a worker stop between the two calls would leave it for
+  // good.
+  if (prepared) await eraseBrowserEntry(item.id);
 
   try {
+    // Try ServiceWorker stream first (for SW-controlled downloads such as
+    // HLS/DASH media pulled through a page ServiceWorker).
     if (typeof item.tabId === "number" && item.tabId >= 0 && typeof chrome.tabs?.sendMessage === "function") {
       const swResult = await pullServiceWorkerStream(
         item.tabId,
@@ -1012,59 +1513,60 @@ async function redirectBrowserDownload(item, url) {
         typeof item.frameId === "number" ? item.frameId : 0
       );
       if (swResult.handled) {
-        await chrome.downloads.cancel(item.id).catch(() => {});
-        await chrome.downloads.removeFile(item.id).catch(() => {});
-        await chrome.downloads.erase({ id: item.id }).catch(() => {});
+        // The bytes went straight into qtIDM over native messaging.
         return;
       }
     }
-    const prepared = await prepareBrowserDownload(url);
-    if (prepared) {
-      await chrome.downloads.cancel(item.id);
-      await chrome.downloads.removeFile(item.id).catch(() => {});
-      await chrome.downloads.erase({ id: item.id });
-      removed = true;
-    }
+
+    const requestId = `${sessionInfo?.id || "session"}:${item.id}:${Math.round(Number(item.startTime) || 0)}`;
     await sendToHost(
-      url, null, item.referrer || "", {}, "", browserSuggestedFilename(item.filename, url, item.mime || ""), request.method, request.body, initialUrl, item.mime || ""
+      url, null, item.referrer || "", {}, "", browserSuggestedFilename(item.filename, url, item.mime || ""),
+      request.method, request.body, initialUrl, item.mime || "", requestId
     );
-    if (!prepared) {
-      await chrome.downloads.cancel(item.id).catch(() => {});
-      await chrome.downloads.removeFile(item.id).catch(() => {});
-      await chrome.downloads.erase({ id: item.id });
-    }
   } catch (error) {
-    if (removed) {
-      const restore = { url: item.url || url };
-      if (request.method === "POST") {
-        restore.method = "POST";
-        restore.body = request.body;
-      }
-      markRestoredDownload(restore.url);
-      await chrome.downloads.download(restore).catch(() => {
-        restoredDownloads.delete(restore.url);
-      });
-    } else if (paused) {
-      await chrome.downloads.resume(item.id).catch(() => {});
-    }
+    // The download is already cancelled; without this the file would be lost.
+    if (cancelled) await restoreBrowserDownload(item, request).catch(() => {});
     throw error;
   }
+}
 
+async function handleBrowserDownloadCreated(item) {
+  const url = item?.finalUrl || item?.url || "";
+  const id = item?.id;
+  if (!url || typeof id !== "number" || reservations.has(id)) return;
+  // Claim the id synchronously: two events for one download can be queued in
+  // the same task, and an await would let both past the gate.
+  reservations.add(id);
+  try {
+    // Manifest V3 gives an extension no way to stop the download manager from
+    // registering a download, so the listener below would always be too late.
+    // Downloads are now intercepted before they start (see handleDownloadIntent).
+    // This post-start path exists only as an explicit fallback.
+    const value = await settings();
+    if (!value.captureAfterStart) return;
+    // The gate is the only place that decides whether this event is a new
+    // download of this browser session. History replay, restores of our own
+    // downloads and repeated events stop here.
+    const reason = await downloadGateReason(item);
+    if (reason) return;
+    await rememberHandled(item);
+    if (!shouldIntercept(item, value)) return;
+    const key = downloadKey(url);
+    pendingUrls.set(key, Date.now() + PENDING_TTL_MS);
+    await persistPending();
+    try {
+      await redirectBrowserDownload(item, url);
+    } finally {
+      pendingUrls.delete(key);
+      await persistPending();
+    }
+  } finally {
+    reservations.delete(id);
+  }
 }
 
 chrome.downloads.onCreated.addListener((item) => {
-  const url = item.finalUrl || item.url;
-  // Some browser versions omit byExtensionId for downloads created by an
-  // extension service worker. The one-shot marker also prevents a restored
-  // browser download from being intercepted in an endless loop.
-  if (!url || consumeRestoredDownload(item.url || url)
-      || item.byExtensionId === chrome.runtime.id || !/^https?:/i.test(url)) {
-    return;
-  }
-  settings()
-    .then((value) => shouldIntercept(item, value)
-      ? redirectBrowserDownload(item, url)
-      : undefined)
+  handleBrowserDownloadCreated(item)
     .catch((error) => showError(`Could not redirect the browser download: ${error.message}`));
 });
 
@@ -1214,6 +1716,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       return;
     }
+    if (message.type === "downloadIntent") {
+      await handleDownloadIntent(message, sender, sendResponse);
+      return;
+    }
+    if (message.type === "navigationIntent") {
+      await handleNavigationIntent(message, sender, sendResponse);
+      return;
+    }
+    if (message.type === "allowNavigation") {
+      sendResponse({ ok: await allowNavigation(message.url) });
+      return;
+    }
     const key = mediaKey(message.tabId);
     if (message.type === "listMedia") {
       const pending = mediaWriteQueues.get(message.tabId);
@@ -1229,6 +1743,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === "saveSettings") {
       const value = { ...defaultSettings, ...message.settings };
       await chrome.storage.local.set({ [settingsKey]: value });
+      await syncNavigationRules().catch(() => {});
       sendResponse({ ok: true, settings: value });
       return;
     }
@@ -1340,3 +1855,8 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   modifierByTab.delete(tabId);
   captureStorage.remove(mediaKey(tabId)).catch(() => {});
 });
+
+// A worker starts with no rules of its own after a browser restart, because
+// session rules belong to the browser run. Rebuilding them here keeps the
+// navigation route active without waiting for a settings change.
+syncNavigationRules().catch(() => {});

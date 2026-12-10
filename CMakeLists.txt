@@ -177,6 +177,9 @@ add_executable(qtIDM-native-host
 )
 
 target_include_directories(qtIDM-native-host PRIVATE src)
+target_compile_definitions(qtIDM-native-host PRIVATE
+    QTIDM_VERSION="${PROJECT_VERSION}"
+)
 target_link_libraries(qtIDM-native-host PRIVATE Qt6::Core Qt6::DBus)
 
 if(QTIDM_BUILD_TESTS)

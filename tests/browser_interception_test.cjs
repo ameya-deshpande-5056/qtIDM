@@ -7,6 +7,12 @@ const vm = require("node:vm");
 
 const ROOT = path.resolve(__dirname, "..");
 
+// The page hook is a separate MAIN-world content script now, so a mock browser
+// loads it from the same directory as the content bridge under test.
+function pageHookSource(relativePath) {
+  return fs.readFileSync(path.join(ROOT, path.dirname(relativePath), "page_hook.js"), "utf8");
+}
+
 function event() {
   const listeners = [];
   const filters = [];
@@ -28,6 +34,7 @@ function browserApi(rootName) {
   const api = {
     runtime: {
       id: "qtidm-test-extension",
+      getURL(resource) { return `chrome-extension://qtidm-test-extension/${resource}`; },
       onInstalled: event(),
       onMessage: event(),
       async sendMessage() { return { ok: true }; },
@@ -40,6 +47,7 @@ function browserApi(rootName) {
       }
     },
     storage: {
+      onChanged: event(),
       local: {
         async get() { return {}; },
         async set() {},
@@ -47,7 +55,9 @@ function browserApi(rootName) {
       }
     },
     contextMenus: {
-      create() {},
+      create(options) { api.contextMenus.created.push(options.id); },
+      created: [],
+      removeAll(callback) { api.contextMenus.created.length = 0; if (callback) callback(); },
       onClicked: event()
     },
     downloads: {
@@ -99,6 +109,22 @@ function browserApi(rootName) {
         async executeScript() {
           return [{ result: ["https://example.test/a.pdf", "https://example.test/b.pdf"] }];
         }
+      },
+      // Session rules only: a redirect rule that sends a file navigation to the
+      // handoff page, and short-lived allow rules that give one URL back.
+      declarativeNetRequest: {
+        sessionRules: [],
+        updateCalls: [],
+        async updateSessionRules(options) {
+          api.declarativeNetRequest.updateCalls.push(options);
+          const removed = new Set(options.removeRuleIds || []);
+          const kept = api.declarativeNetRequest.sessionRules.filter((rule) => !removed.has(rule.id));
+          const added = (options.addRules || []).filter((rule) => !kept.some((other) => other.id === rule.id));
+          api.declarativeNetRequest.sessionRules = kept.concat(added);
+        },
+        async getSessionRules() {
+          return api.declarativeNetRequest.sessionRules;
+        }
       }
     } : {}),
     webRequest: {
@@ -142,7 +168,9 @@ async function testVariant(relativePath, rootName) {
   );
 
   for (const eventName of ["onBeforeSendHeaders", "onHeadersReceived"]) {
-    const types = mock.api.webRequest[eventName].filters[0]?.types || [];
+    // Firefox registers a second, blocking response listener for downloads in
+    // addition to the media listener, so check every registration.
+    const types = mock.api.webRequest[eventName].filters.flatMap((filter) => filter?.types || []);
     assert.ok(
       types.includes("main_frame") && types.includes("sub_frame"),
       `${rootName} must observe headers for downloads initiated by frame navigation`
@@ -235,12 +263,16 @@ async function testVariant(relativePath, rootName) {
   assert.equal(fallbackContext.headers.Origin, "https://player.example.test");
   mock.calls.length = 0;
 
-  mock.api.webRequest.onHeadersReceived.listeners[0]({
-    url: "https://example.test/archive.bin",
-    responseHeaders: [
-      { name: "Content-Disposition", value: 'attachment; filename="Server supplied name.mp4"' }
-    ]
-  });
+  // Firefox registers a blocking download listener in addition to the media
+  // listener, so feed every registration.
+  for (const listener of mock.api.webRequest.onHeadersReceived.listeners) {
+    listener({
+      url: "https://example.test/archive.bin",
+      responseHeaders: [
+        { name: "Content-Disposition", value: 'attachment; filename="Server supplied name.mp4"' }
+      ]
+    });
+  }
 
   const item = {
     id: 7,
@@ -254,8 +286,10 @@ async function testVariant(relativePath, rootName) {
   );
   assert.deepEqual(
     mock.calls,
-    ["pause", "native", "cancel", "removeFile", "erase", "native"],
-    `${rootName} must remove the browser file before opening qtIDM's download dialog`
+    rootName === "chrome"
+      ? ["native", "cancel", "removeFile", "erase", "native"]
+      : ["native", "cancel", "erase", "native"],
+    `${rootName} must cancel and erase the browser download before opening qtIDM's download dialog`
   );
 
   for (const copy of [1, 2, 37]) {
@@ -284,8 +318,8 @@ async function testVariant(relativePath, rootName) {
   );
   assert.deepEqual(
     mock.calls,
-    ["pause", "native", "resume"],
-    `${rootName} must resume the browser download when native messaging fails`
+    ["native"],
+    `${rootName} must leave the browser download alone when the native host is unavailable`
   );
 
   mock.failNative(null);
@@ -298,10 +332,10 @@ async function testVariant(relativePath, rootName) {
     ),
     /application rejected download/
   );
-  await Promise.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 25));
   assert.deepEqual(
     mock.calls,
-    ["pause", "native", "cancel", "removeFile", "erase", "native", "download"],
+    [...(rootName === "chrome" ? ["native", "cancel", "removeFile", "erase"] : ["native", "cancel", "erase"]), "native", "download"],
     `${rootName} must restore a rejected browser download without intercepting the restoration`
   );
 
@@ -769,17 +803,20 @@ async function testVariant(relativePath, rootName) {
     { id: 501, tabId: 101, url: swUrl, filename: "", mime: "application/zip" },
     swUrl
   );
-  const swNativeTypes = mock.nativeMessages.map((m) => m.type);
+  // Untyped messages are the prepare request that opens the native host before
+  // the browser download is cancelled.
+  const swMessages = mock.nativeMessages.filter((m) => typeof m.type === "string");
+  const swNativeTypes = swMessages.map((m) => m.type);
   assert.deepEqual(
     swNativeTypes,
     ["swStreamBegin", "swStreamChunk", "swStreamChunk", "swStreamChunk", "swStreamFinish"],
     `${rootName} must stream ServiceWorker-controlled downloads in 32 KiB chunks over Native Messaging`
   );
-  assert.equal(mock.nativeMessages[0].filename, "MegaDecrypted.zip");
-  assert.equal(mock.nativeMessages[0].expectedSize, 70000);
-  assert.equal(mock.nativeMessages[4].totalBytes, 70000);
+  assert.equal(swMessages[0].filename, "MegaDecrypted.zip");
+  assert.equal(swMessages[0].expectedSize, 70000);
+  assert.equal(swMessages[4].totalBytes, 70000);
   const reassembled = Buffer.concat(
-    mock.nativeMessages
+    swMessages
       .filter((m) => m.type === "swStreamChunk")
       .map((m) => Buffer.from(m.data, "base64"))
   );
@@ -801,7 +838,11 @@ async function testVariant(relativePath, rootName) {
     /disk full/
   );
   assert.equal(swReleased, true, "Mid-stream failure must release tab ReadableStream reader");
-  assert.equal(mock.nativeMessages.at(-1)?.type, "swStreamAbort", "Mid-stream failure must abort native host stream session");
+  assert.equal(
+    mock.nativeMessages.filter((m) => typeof m.type === "string").at(-1)?.type,
+    "swStreamAbort",
+    "Mid-stream failure must abort native host stream session"
+  );
   mock.api.runtime.sendNativeMessage = origSendNative;
 
   // Selected links batch dispatch & empty selection error handling
@@ -854,12 +895,8 @@ async function testContentBridge(relativePath) {
     remove() { this.removed = true; }
   }
 
-  let injectedScriptSource = "";
   const docEl = {
-    appendChild(node) {
-      if (node.tagName === "SCRIPT") injectedScriptSource = node.textContent;
-      return node;
-    }
+    appendChild(node) { return node; }
   };
 
   function makeURLCtor() {
@@ -916,9 +953,10 @@ async function testContentBridge(relativePath) {
     },
     chrome: {
       runtime: {
-        async sendMessage(msg) { sentMessages.push(msg); return { ok: true }; },
+        async sendMessage(msg) { if (msg?.type === "getSettings") return { ok: true }; sentMessages.push(msg); return { ok: true }; },
         onMessage: { addListener(fn) { runtimeListeners.push(fn); } }
-      }
+      },
+      storage: { onChanged: { addListener() {} } }
     },
     fetch: async () => ({})
   };
@@ -927,9 +965,17 @@ async function testContentBridge(relativePath) {
 
   vm.createContext(context);
   vmGlobal = vm.runInContext("this", context);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, relativePath), "utf8"), context, { filename: relativePath });
-  assert.ok(injectedScriptSource.length > 0, `${relativePath} must inject the page hook script`);
-  vm.runInContext(injectedScriptSource, context, { filename: `${relativePath}#page-hook` });
+  const bridgeSource = fs.readFileSync(path.join(ROOT, relativePath), "utf8");
+  assert.ok(
+    !/__qtidmHookInstalled/.test(bridgeSource),
+    `${relativePath} must load the page hook from page_hook.js, not from an inline copy`
+  );
+  assert.ok(
+    /getPageHookSource/.test(bridgeSource),
+    `${relativePath} must ask the background for the one-time inline fallback`
+  );
+  vm.runInContext(bridgeSource, context, { filename: relativePath });
+  vm.runInContext(pageHookSource(relativePath), context, { filename: `${relativePath}#page-hook` });
 
   // 1. Native toString() masking
   assert.equal(context.URL.createObjectURL.toString(), "function createObjectURL() { [native code] }");
@@ -1000,6 +1046,44 @@ async function testContentBridge(relativePath) {
   assert.equal(sentMessages.length, 2, "Programmatic anchor click must update blob filename");
   assert.equal(sentMessages[1].filename, "ExportedData.zip");
 
+  // 9. A download link is stopped before the browser starts a download, and a
+  // normal page link is left alone.
+  const clickListeners = windowListeners.get("click") || [];
+  assert.ok(clickListeners.length > 0, `${relativePath} must listen for clicks`);
+  const makeLink = (href) => ({
+    href,
+    download: "",
+    hasAttribute(name) { return name === "href"; },
+    matches(selector) { return selector === "a[href]"; },
+    closest(selector) { return selector === "a[href]" ? this : null; }
+  });
+  const clickLink = (href) => {
+    const link = makeLink(href);
+    const state = { prevented: 0, stopped: 0 };
+    const event = {
+      target: link,
+      composedPath: () => [link],
+      preventDefault() { state.prevented += 1; },
+      stopImmediatePropagation() { state.stopped += 1; }
+    };
+    for (const listener of clickListeners) listener(event);
+    return state;
+  };
+
+  sentMessages.length = 0;
+  const stoppedDownload = clickLink("https://files.example.test/release/app.zip");
+  assert.equal(stoppedDownload.prevented, 1, `${relativePath} must stop a download link before the browser acts`);
+  assert.equal(stoppedDownload.stopped, 1);
+  const intent = sentMessages.find((message) => message.type === "downloadIntent");
+  assert.ok(intent, `${relativePath} must report the download intent to the background`);
+  assert.equal(intent.url, "https://files.example.test/release/app.zip");
+  assert.equal(intent.filename, "");
+
+  sentMessages.length = 0;
+  const normalPage = clickLink("https://files.example.test/docs/index.html");
+  assert.equal(normalPage.prevented, 0, "an ordinary page link must keep its default action");
+  assert.equal(sentMessages.length, 0);
+
   // 9. downloadBlobInPage must refresh revoked blob and click a hidden anchor
   clickedAnchors.length = 0;
   let inPageReply = null;
@@ -1011,12 +1095,11 @@ async function testContentBridge(relativePath) {
 }
 
 async function testShadowDomTraversal(relativePath) {
-  function createMockDomEnv({ allowInlineScript = true, preExistingOpenShadowUrl = "" } = {}) {
+  function createMockDomEnv({ installPageHook = true, preExistingOpenShadowUrl = "" } = {}) {
     const sentMessages = [];
     const windowListeners = new Map();
     const docListeners = new Map();
     const observers = [];
-    let injectedScriptSource = "";
     let blobSeq = 0;
 
     function notifyObservers(target, mutation) {
@@ -1073,13 +1156,7 @@ async function testShadowDomTraversal(relativePath) {
         return cur.rootRef || cur;
       }
       appendChild(child) {
-        if (child.tagName === "SCRIPT") {
-          injectedScriptSource = child.textContent;
-          if (allowInlineScript && injectedScriptSource) {
-            vm.runInContext(injectedScriptSource, context, { filename: `${relativePath}#page-hook` });
-          }
-          return child;
-        }
+        if (child.tagName === "SCRIPT") return child;
         child.parentElement = this.nodeType === 1 ? this : null;
         child.rootRef = this.nodeType === 11 ? this : this.getRootNode();
         child.isConnected = this.isConnected || this.nodeType === 11;
@@ -1231,7 +1308,7 @@ async function testShadowDomTraversal(relativePath) {
       },
       chrome: {
         runtime: {
-          async sendMessage(msg) { sentMessages.push(msg); return { ok: true }; },
+          async sendMessage(msg) { if (msg?.type === "getSettings") return { ok: true }; sentMessages.push(msg); return { ok: true }; },
           onMessage: { addListener() {} }
         }
       },
@@ -1242,18 +1319,21 @@ async function testShadowDomTraversal(relativePath) {
     vm.createContext(context);
     vmGlobal = vm.runInContext("this", context);
     vm.runInContext(fs.readFileSync(path.join(ROOT, relativePath), "utf8"), context, { filename: relativePath });
+    if (installPageHook) {
+      vm.runInContext(pageHookSource(relativePath), context, { filename: `${relativePath}#page-hook` });
+    }
     return { context, sentMessages, windowListeners, docElement, MockElement, MockShadowRoot, MockAnchor, MockMediaSource };
   }
 
   // --- A. Full Main-World Page Hook Shadow DOM Tests ---
   const env = createMockDomEnv({
-    allowInlineScript: true,
+    installPageHook: true,
     preExistingOpenShadowUrl: "https://cdn.example.test/preexisting-dsd.mp4"
   });
   const { context, sentMessages, windowListeners, docElement, MockElement, MockShadowRoot, MockMediaSource } = env;
 
   // 1. Pre-existing open Shadow DOM discovered EXACTLY ONCE (zero duplicate observers) & DOM attribute cleaned up
-  assert.equal(docElement.getAttribute("data-qtidm-hook"), null, "Temporary handshake attribute must be removed from DOM");
+  assert.equal(docElement.getAttribute("data-qtidm-hook"), "1", "The hook must mark the document so a late content script learns that it ran");
   assert.equal(sentMessages.length, 1, `${relativePath} must report pre-existing open Shadow DOM media exactly once without duplication`);
   assert.equal(sentMessages[0].url, "https://cdn.example.test/preexisting-dsd.mp4");
   assert.equal(sentMessages[0].mediaType, "Video");
@@ -1408,14 +1488,16 @@ async function testShadowDomTraversal(relativePath) {
   }
   assert.doesNotThrow(() => context.__qtidm_shadow.scan(currentHost), "Deeply nested shadow tree must respect MAX_SHADOW_DEPTH cleanly");
 
-  // --- B. Strict-CSP Fallback Mode (inline script blocked) ---
+  // --- B. Fallback Mode: the hook did not run (old install, blocked file) ---
   const cspEnv = createMockDomEnv({
-    allowInlineScript: false,
+    installPageHook: false,
     preExistingOpenShadowUrl: "https://cdn.example.test/csp-open-shadow.mp4"
   });
+  // The fallback scan waits one task so the main-world hook can go first.
+  await new Promise((resolve) => setTimeout(resolve, 20));
   assert.ok(
     cspEnv.sentMessages.some((m) => m.type === "discoveredMedia" && m.url === "https://cdn.example.test/csp-open-shadow.mp4"),
-    `${relativePath} must fall back to isolated-world open Shadow DOM traversal when CSP blocks inline scripts`
+    `${relativePath} must fall back to isolated-world open Shadow DOM traversal when the page hook did not run`
   );
   // Dynamically added host with nested open shadow root under strict CSP
   cspEnv.sentMessages.length = 0;
@@ -1557,7 +1639,7 @@ async function testFrameworkComponentSniffing(relativePath) {
     },
     chrome: {
       runtime: {
-        async sendMessage(msg) { sentMessages.push(msg); return { ok: true }; },
+        async sendMessage(msg) { if (msg?.type === "getSettings") return { ok: true }; sentMessages.push(msg); return { ok: true }; },
         onMessage: { addListener() {} }
       }
     },
@@ -1568,6 +1650,7 @@ async function testFrameworkComponentSniffing(relativePath) {
   vm.createContext(context);
   vmGlobal = vm.runInContext("this", context);
   vm.runInContext(fs.readFileSync(path.join(ROOT, relativePath), "utf8"), context, { filename: relativePath });
+  vm.runInContext(pageHookSource(relativePath), context, { filename: `${relativePath}#page-hook` });
 
   const sniffer = context.__qtidm_component_sniffer;
   assert.ok(sniffer && typeof sniffer.sniffElement === "function", `${relativePath} must install window.__qtidm_component_sniffer`);
@@ -1729,6 +1812,13 @@ async function testCrossOriginIframeBridge(relativePath) {
   assert.equal(chromeManifest.content_scripts[0].match_origin_as_fallback, true);
   assert.equal(firefoxManifest.content_scripts[0].all_frames, true);
   assert.equal(firefoxManifest.content_scripts[0].match_about_blank, true);
+  for (const [name, manifest] of [["chrome", chromeManifest], ["firefox", firefoxManifest]]) {
+    const hook = manifest.content_scripts.find((entry) => (entry.js || []).includes("page_hook.js"));
+    assert.ok(hook, `${name} must register page_hook.js as a content script`);
+    assert.equal(hook.world, "MAIN", `${name} must run the page hook in the page world, where a CSP cannot block it`);
+    assert.equal(hook.run_at, "document_start");
+    assert.equal(hook.all_frames, true);
+  }
 
   function createFrameRealm({ href, referrer = "", title = "", topWindowRef = null, hasRuntime = true, childFrames = [] }) {
     const sentMessages = [];
@@ -1788,7 +1878,7 @@ async function testCrossOriginIframeBridge(relativePath) {
       chrome: hasRuntime
         ? {
             runtime: {
-              async sendMessage(msg) { sentMessages.push(msg); return { ok: true }; },
+              async sendMessage(msg) { if (msg?.type === "getSettings") return { ok: true }; sentMessages.push(msg); return { ok: true }; },
               onMessage: { addListener(fn) { runtimeListeners.push(fn); } }
             }
           }
@@ -1809,6 +1899,7 @@ async function testCrossOriginIframeBridge(relativePath) {
       getProxy: () => vmGlobal,
       boot() {
         vm.runInContext(fs.readFileSync(path.join(ROOT, relativePath), "utf8"), context, { filename: relativePath });
+        vm.runInContext(pageHookSource(relativePath), context, { filename: `${relativePath}#page-hook` });
       }
     };
   }
@@ -2016,6 +2107,7 @@ async function testServiceWorkerStreamPuller(relativePath) {
   vm.createContext(context);
   vmGlobal = vm.runInContext("this", context);
   vm.runInContext(fs.readFileSync(path.join(ROOT, relativePath), "utf8"), context, { filename: relativePath });
+  vm.runInContext(pageHookSource(relativePath), context, { filename: `${relativePath}#page-hook` });
 
   const sendRuntime = (msg) => new Promise((resolve) => {
     runtimeListeners[0](msg, {}, resolve);
@@ -2081,9 +2173,816 @@ async function testServiceWorkerStreamPuller(relativePath) {
   assert.equal(context.__qtidm_sw_puller.activeCount(), 0, "pagehide must abort and release all active ServiceWorker streams");
 }
 
+// ---------------------------------------------------------------------------
+// Download interception gate regression tests.
+//
+// These tests drive the real background script with a fake browser that
+// delivers events the way the real ones do: downloads.onCreated fires *after*
+// the DownloadItem exists. Storage is shared between worker instances so a
+// terminated and restarted background context can be simulated, and cleared to
+// simulate a browser restart.
+// ---------------------------------------------------------------------------
+
+function settle(ms = 30) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function fakeEvent() {
+  const listeners = [];
+  const filters = [];
+  return {
+    listeners,
+    filters,
+    addListener(listener, filter) {
+      listeners.push(listener);
+      filters.push(filter);
+    }
+  };
+}
+
+function fakeStorageArea(store) {
+  return {
+    async get(keys) {
+      if (keys == null) return { ...store };
+      const names = Array.isArray(keys) ? keys : [keys];
+      const values = {};
+      for (const name of names) {
+        if (Object.prototype.hasOwnProperty.call(store, name)) values[name] = store[name];
+      }
+      return values;
+    },
+    async set(values) { Object.assign(store, values); },
+    async remove(name) { delete store[name]; }
+  };
+}
+
+function createDownloadMock(rootName, stores) {
+  const calls = [];
+  const nativeMessages = [];
+  const control = { nativeMode: "ok", searchResult: null };
+  const downloads = { onCreated: fakeEvent(), onChanged: fakeEvent() };
+  let nextId = 900;
+  const api = {
+    runtime: {
+      id: `qtidm-${rootName}-test`,
+      lastError: null,
+      onInstalled: fakeEvent(),
+      onMessage: fakeEvent(),
+      async sendMessage() { return { ok: true }; },
+      async sendNativeMessage(_host, message) {
+        nativeMessages.push(message);
+        calls.push(message.prepare ? "prepare" : "native");
+        if (control.nativeMode === "unavailable") throw new Error("native host unavailable");
+        if (control.nativeMode === "refuse" && message.prepare !== true) {
+          return { ok: true, accepted: false, message: "qtIDM refused the download." };
+        }
+        return { ok: true, prepared: message.prepare === true, accepted: message.prepare !== true };
+      }
+    },
+    storage: {
+      session: fakeStorageArea(stores.session),
+      local: fakeStorageArea(stores.local),
+      onChanged: fakeEvent()
+    },
+    downloads: Object.assign(downloads, {
+      async cancel(id) { calls.push(`cancel:${id}`); },
+      async removeFile(id) { calls.push(`removeFile:${id}`); },
+      async erase(query) { calls.push(`erase:${query.id}`); return [query.id]; },
+      async pause(id) { calls.push(`pause:${id}`); },
+      async resume(id) { calls.push(`resume:${id}`); },
+      async search() { return control.searchResult ? control.searchResult.slice() : []; },
+      async download(options) {
+        calls.push("download");
+        const id = ++nextId;
+        // Chromium does not always set byExtensionId on downloads an extension
+        // creates, so the fake leaves it unset: only the gate can stop a loop.
+        setTimeout(() => {
+          for (const listener of downloads.onCreated.listeners) {
+            listener({ id, url: options.url, state: "in_progress", startTime: Date.now() });
+          }
+        }, 0);
+        return id;
+      }
+    }),
+    cookies: { async getAll() { return []; } },
+    tabs: {
+      onRemoved: fakeEvent(),
+      async get() { return { id: 1, url: "https://example.test/page" }; },
+      async query() { return [{ id: 1, active: true, url: "https://example.test/page" }]; },
+      async sendMessage() { return null; }
+    },
+    webRequest: {
+      onBeforeRequest: fakeEvent(),
+      onBeforeSendHeaders: fakeEvent(),
+      onHeadersReceived: fakeEvent()
+    },
+    contextMenus: { removeAll(callback) { if (callback) callback(); }, create() {}, onClicked: fakeEvent() }
+  };
+  if (rootName === "chrome") {
+    api.action = { async setBadgeText() {}, async setTitle() {} };
+    api.scripting = { async executeScript() { return []; } };
+  } else {
+    api.browserAction = { async setBadgeText() {}, async setTitle() {} };
+  }
+  return { api, calls, nativeMessages, control, downloads };
+}
+
+function startWorker(relativePath, rootName, stores, captureAfterStart = true) {
+  // The post-start path is an opt-in fallback now, so the tests that exercise it
+  // enable it unless the scenario says otherwise.
+  const stored = stores.local["qtidm-settings"] || {};
+  if (!("captureAfterStart" in stored)) {
+    stores.local["qtidm-settings"] = { ...stored, captureAfterStart };
+  }
+  const mock = createDownloadMock(rootName, stores);
+  const context = {
+    [rootName]: mock.api,
+    URL,
+    navigator: { userAgent: "qtIDM download gate test" },
+    btoa(value) { return Buffer.from(value, "binary").toString("base64"); },
+    unescape,
+    console: { error() {} }
+  };
+  vm.createContext(context);
+  vm.runInContext(
+    fs.readFileSync(path.join(ROOT, relativePath), "utf8"),
+    context,
+    { filename: relativePath }
+  );
+  return {
+    ...mock,
+    context,
+    fire(item) {
+      for (const listener of mock.downloads.onCreated.listeners) listener(item);
+    }
+  };
+}
+
+function downloadMessages(mock) {
+  return mock.nativeMessages.filter((message) => !message.prepare);
+}
+
+async function testDownloadGate(relativePath, rootName) {
+  const label = rootName === "chrome" ? "Chrome" : "Firefox";
+  // The two browsers need different cleanup calls for the same goal.
+  // Chrome requires removeFile() before erase() to drop a completed file.
+  // Firefox rejects removeFile() for an incomplete download and its cancel()
+  // already removes the partial data, so it cancels and erases only.
+  const interceptCalls = (id) => (rootName === "chrome"
+    ? ["prepare", `cancel:${id}`, `removeFile:${id}`, `erase:${id}`, "native"]
+    : ["prepare", `cancel:${id}`, `erase:${id}`, "native"]);
+  const newDownload = (id, url, extra = {}) => ({
+    id,
+    url,
+    state: "in_progress",
+    startTime: Date.now(),
+    filename: "file.bin",
+    ...extra
+  });
+
+  // A new download is forwarded once, with a protocol version and an
+  // idempotency key, and the browser entry is cancelled and erased.
+  {
+    const stores = { session: {}, local: {} };
+    const worker = startWorker(relativePath, rootName, stores);
+    worker.fire(newDownload(1, "https://example.test/a.zip"));
+    await settle();
+    assert.deepEqual(
+      worker.calls,
+      interceptCalls(1),
+      `${label} must cancel and erase the browser download before qtIDM asks about it`
+    );
+    assert.ok(
+      !worker.calls.some((call) => call.startsWith("pause")),
+      `${label} must not pause downloads, because a paused item is restored on the next launch`
+    );
+    if (rootName === "browser") {
+      assert.ok(
+        !worker.calls.some((call) => call.startsWith("removeFile")),
+        "Firefox must not call removeFile(): the API rejects every incomplete download"
+      );
+    }
+    const forwarded = downloadMessages(worker)[0];
+    assert.equal(forwarded.protocol, 2, `${label} must declare the native-messaging protocol version`);
+    assert.equal(forwarded.downloads[0].requestId, forwarded.requestId);
+    assert.match(forwarded.requestId, /^[A-Za-z0-9._:-]+$/);
+    assert.equal(forwarded.downloads[0].url, "https://example.test/a.zip");
+  }
+
+  // Chrome replays its recorded download list through onCreated at launch
+  // (chromium issue 451089037). Those items must never reach qtIDM.
+  {
+    const stores = { session: {}, local: {} };
+    const worker = startWorker(relativePath, rootName, stores);
+    const now = Date.now();
+    for (const item of [
+      { id: 20, url: "https://example.test/done.iso", state: "complete", startTime: now - 900000 },
+      { id: 21, url: "https://example.test/cancelled.iso", state: "interrupted", startTime: now - 800000 },
+      { id: 22, url: "https://example.test/inflight.iso", state: "in_progress", startTime: now - 700000 }
+    ]) {
+      worker.fire(item);
+    }
+    await settle();
+    assert.deepEqual(
+      worker.calls,
+      [],
+      `${label} must not revive downloads recorded before this browser session`
+    );
+  }
+
+  // Browser restart: session storage is gone and the old entries are replayed.
+  {
+    const stores = { session: {}, local: {} };
+    const first = startWorker(relativePath, rootName, stores);
+    first.fire(newDownload(30, "https://example.test/repeat.zip"));
+    await settle();
+    assert.equal(downloadMessages(first).length, 1);
+
+    stores.session = {}; // the browser clears storage.session when it exits
+    const second = startWorker(relativePath, rootName, stores);
+    const now = Date.now();
+    second.fire({ id: 30, url: "https://example.test/repeat.zip", state: "interrupted", startTime: now - 3600000 });
+    second.fire({ id: 31, url: "https://example.test/repeat.zip", state: "complete", startTime: now - 3500000 });
+    await settle();
+    assert.deepEqual(
+      second.calls,
+      [],
+      `${label} must not prompt again for a download from a previous browser run`
+    );
+
+    second.fire(newDownload(32, "https://example.test/fresh.zip"));
+    await settle();
+    assert.equal(
+      downloadMessages(second).length,
+      1,
+      `${label} must still intercept a genuinely new download after a restart`
+    );
+  }
+
+  // Background restart inside one browser session: the same event arrives again.
+  {
+    const stores = { session: {}, local: {} };
+    const first = startWorker(relativePath, rootName, stores);
+    const item = newDownload(40, "https://example.test/once.zip");
+    first.fire(item);
+    await settle();
+    assert.equal(downloadMessages(first).length, 1);
+
+    const restarted = startWorker(relativePath, rootName, stores);
+    restarted.fire({ ...item, startTime: Date.now() });
+    await settle();
+    assert.deepEqual(
+      restarted.calls,
+      [],
+      `${label} must not submit one download twice when the worker restarts`
+    );
+  }
+
+  // Two events for one download queued in the same task: one logical request.
+  {
+    const stores = { session: {}, local: {} };
+    const worker = startWorker(relativePath, rootName, stores);
+    const item = newDownload(50, "https://example.test/twice.zip");
+    worker.fire(item);
+    worker.fire(item);
+    await settle();
+    assert.equal(
+      downloadMessages(worker).length,
+      1,
+      `${label} must collapse duplicate events into one request`
+    );
+  }
+
+  // A refused download goes back to the browser and is not intercepted again.
+  {
+    const stores = { session: {}, local: {} };
+    const worker = startWorker(relativePath, rootName, stores);
+    worker.control.nativeMode = "refuse";
+    worker.fire(newDownload(60, "https://example.test/refused.zip"));
+    await settle(80);
+    assert.deepEqual(
+      worker.calls,
+      [...interceptCalls(60), "download"],
+      `${label} must replay a refused download without intercepting the replay`
+    );
+    assert.equal(downloadMessages(worker).length, 1, `${label} must not resubmit a refused download`);
+  }
+
+  // A refused download whose request was redirected must not be intercepted
+  // again: the replay starts at the original URL, not at finalUrl.
+  {
+    const stores = { session: {}, local: {} };
+    const worker = startWorker(relativePath, rootName, stores);
+    worker.control.nativeMode = "refuse";
+    worker.fire({
+      id: 65,
+      url: "https://example.test/start",
+      finalUrl: "https://mirror.example.test/final.zip",
+      state: "in_progress",
+      startTime: Date.now(),
+      filename: "final.zip"
+    });
+    await settle(80);
+    assert.deepEqual(
+      worker.calls,
+      [...interceptCalls(65), "download"],
+      `${label} must replay a redirected download without intercepting the replay`
+    );
+    assert.equal(
+      downloadMessages(worker).length,
+      1,
+      `${label} must not submit a redirected download twice through the restore path`
+    );
+  }
+
+  // Native host unavailable: the browser download is left untouched.
+  {
+    const stores = { session: {}, local: {} };
+    const worker = startWorker(relativePath, rootName, stores);
+    worker.control.nativeMode = "unavailable";
+    worker.fire(newDownload(70, "https://example.test/offline.zip"));
+    await settle();
+    assert.deepEqual(
+      worker.calls,
+      ["prepare"],
+      `${label} must leave the browser download alone when qtIDM is unreachable`
+    );
+  }
+
+  // Excluded hosts and URL patterns stay with the browser.
+  {
+    const stores = {
+      session: {},
+      local: {
+        "qtidm-settings": {
+          excludedHosts: "*.blocked.test",
+          excludedPatterns: "example.test/private/*"
+        }
+      }
+    };
+    const worker = startWorker(relativePath, rootName, stores);
+    worker.fire(newDownload(80, "https://cdn.blocked.test/file.zip"));
+    worker.fire(newDownload(81, "https://example.test/private/file.zip"));
+    await settle();
+    assert.deepEqual(
+      worker.calls,
+      [],
+      `${label} must leave excluded hosts and URL patterns to the browser`
+    );
+
+    worker.fire(newDownload(82, "https://example.test/public/file.zip"));
+    await settle();
+    assert.equal(downloadMessages(worker).length, 1, `${label} must still intercept allowed URLs`);
+  }
+
+  // Unsupported schemes and downloads created by the extension are ignored.
+  {
+    const stores = { session: {}, local: {} };
+    const worker = startWorker(relativePath, rootName, stores);
+    worker.fire(newDownload(90, "data:application/octet-stream;base64,AAAA"));
+    worker.fire(newDownload(91, "https://example.test/own.zip", { byExtensionId: `qtidm-${rootName}-test` }));
+    await settle();
+    assert.deepEqual(
+      worker.calls,
+      [],
+      `${label} must ignore unsupported schemes and downloads it created itself`
+    );
+  }
+
+  // A restored record keeps the reason it stopped, even when the state field is
+  // missing. Chrome stores a cancelled download as interrupted with
+  // error USER_CANCELED.
+  {
+    const stores = { session: {}, local: {} };
+    const worker = startWorker(relativePath, rootName, stores);
+    worker.fire({ id: 92, url: "https://example.test/user-cancelled.zip", error: "USER_CANCELED", startTime: Date.now() });
+    await settle();
+    assert.deepEqual(
+      worker.calls,
+      [],
+      `${label} must ignore a restored record that still carries its stop reason`
+    );
+  }
+
+  // A download link click is handled before the browser creates any item.
+  {
+    const stores = { session: {}, local: {} };
+    const worker = startWorker(relativePath, rootName, stores);
+    let reply = null;
+    // Chrome answers through the callback, Firefox through the returned promise.
+    const outcome = worker.api.runtime.onMessage.listeners[0](
+      { type: "downloadIntent", url: "https://example.test/app.zip", filename: "app.zip" },
+      { tab: { id: 1, url: "https://example.test/page" }, url: "https://example.test/page" },
+      (response) => { reply = response; }
+    );
+    if (outcome && typeof outcome.then === "function") reply = await outcome;
+    await settle(10);
+    assert.equal(reply?.ok, true, `${label} must accept a pre-download intent`);
+    assert.deepEqual(
+      worker.calls,
+      ["prepare", "native"],
+      `${label} must forward a pre-download intent without touching the download manager`
+    );
+    assert.equal(downloadMessages(worker).length, 1);
+  }
+
+  // The post-start fallback stays off unless the user opts in.
+  {
+    const stores = { session: {}, local: {} };
+    const worker = startWorker(relativePath, rootName, stores, false);
+    worker.fire(newDownload(95, "https://example.test/server-attachment.zip"));
+    await settle();
+    assert.deepEqual(
+      worker.calls,
+      [],
+      `${label} must leave a download it could not intercept before start to the browser by default`
+    );
+  }
+
+  // Firefox: the response is cancelled before any download item exists.
+  if (rootName === "browser") {
+    const stores = { session: {}, local: {} };
+    const worker = startWorker(relativePath, rootName, stores);
+    await settle();
+    const event = worker.api.webRequest.onHeadersReceived;
+    const index = event.filters.findIndex((filter) => Array.isArray(filter?.types)
+      && filter.types.length === 1 && filter.types[0] === "main_frame");
+    assert.ok(index >= 0, "Firefox must register a blocking response listener for downloads");
+    const response = event.listeners[index]({
+      url: "https://example.test/server-file.zip",
+      method: "GET",
+      type: "main_frame",
+      tabId: 1,
+      timeStamp: Date.now(),
+      originUrl: "https://example.test/page",
+      responseHeaders: [
+        { name: "Content-Disposition", value: 'attachment; filename="server-file.zip"' },
+        { name: "Content-Type", value: "application/zip" }
+      ]
+    });
+    // The value comes from the script's own realm, so compare the property.
+    assert.equal(response?.cancel, true, "Firefox must cancel the response before the download manager sees it");
+    assert.ok(
+      !worker.calls.some((call) => call.startsWith("cancel:") || call.startsWith("pause:")),
+      "Firefox must not cancel or pause a download item, because none may exist"
+    );
+    await settle();
+    const forwarded = downloadMessages(worker).at(-1);
+    assert.equal(forwarded.downloads[0].url, "https://example.test/server-file.zip");
+    assert.equal(forwarded.downloads[0].suggestedFilename, "server-file.zip");
+    assert.equal(forwarded.protocol, 2);
+
+    // A refused pre-download request goes back to the browser, and that replay
+    // must not be cancelled again.
+    worker.control.nativeMode = "refuse";
+    worker.calls.length = 0;
+    const replayUrl = "https://example.test/refused.zip";
+    const refused = event.listeners[index]({
+      url: replayUrl, method: "GET", type: "main_frame", tabId: 1, timeStamp: Date.now(),
+      responseHeaders: [{ name: "Content-Disposition", value: "attachment" }]
+    });
+    assert.equal(refused?.cancel, true);
+    await settle(80);
+    assert.ok(worker.calls.includes("download"), "Firefox must replay a refused download into the browser");
+    const replay = event.listeners[index]({
+      url: replayUrl, method: "GET", type: "main_frame", tabId: 1, timeStamp: Date.now(),
+      responseHeaders: [{ name: "Content-Disposition", value: "attachment" }]
+    });
+    assert.equal(replay, undefined, "a download replayed by this extension must not be cancelled again");
+  }
+
+  // Firefox: erase a cancelled entry again while the list still reports it.
+  if (rootName === "browser") {
+    const stores = { session: {}, local: {} };
+    const worker = startWorker(relativePath, rootName, stores);
+    worker.control.searchResult = [{ id: 93, state: "interrupted" }];
+    worker.fire(newDownload(93, "https://example.test/retry-erase.zip"));
+    await settle();
+    assert.deepEqual(
+      worker.calls,
+      ["prepare", "cancel:93", "erase:93", "erase:93", "native"],
+      "Firefox must erase a cancelled entry again while the download list still reports it"
+    );
+  }
+}
+
+// The navigation route: a declarativeNetRequest redirect sends a GET navigation
+// that ends in a file type to handoff.html, and the page hands the URL to the
+// native host. No chrome.downloads call takes part in this path.
+function navigationWorker() {
+  const mock = browserApi("chrome");
+  const context = {
+    chrome: mock.api,
+    URL,
+    navigator: { userAgent: "qtIDM interception test" },
+    btoa(value) { return Buffer.from(value, "binary").toString("base64"); },
+    unescape,
+    console: { error() {} }
+  };
+  vm.createContext(context);
+  vm.runInContext(
+    fs.readFileSync(path.join(ROOT, "browser/chrome/service_worker.js"), "utf8"),
+    context,
+    { filename: "browser/chrome/service_worker.js" }
+  );
+  return { context, mock };
+}
+
+// Install and update must reset the state and still create the menu entries.
+async function testInstallStateReset() {
+  const { context, mock } = navigationWorker();
+  const now = Date.now();
+  await context.rememberHandled({ id: 41 });
+  assert.equal(
+    await context.downloadGateReason({ id: 41, url: "https://example.test/a.zip", state: "in_progress", startTime: now }),
+    "already-handled"
+  );
+  await context.clearExtensionState();
+  assert.equal(
+    await context.downloadGateReason({ id: 41, url: "https://example.test/a.zip", state: "in_progress", startTime: now }),
+    "",
+    "an install or update must forget handled ids"
+  );
+  assert.ok(
+    mock.api.declarativeNetRequest.sessionRules.some((rule) => rule.id === 5001),
+    "navigation rules must be rebuilt after the reset"
+  );
+  // A smaller saved list must not leave the old trailing rules behind.
+  mock.api.storage.local.get = async () => ({ "qtidm-settings": { includedExtensions: "zip,7z" } });
+  await context.syncNavigationRules();
+  assert.equal(
+    mock.api.declarativeNetRequest.sessionRules.filter((rule) => rule.action.type === "redirect").length,
+    1,
+    "a shorter list must remove the rules it no longer needs"
+  );
+
+  // The install handler must run to the end: it clears state, then creates
+  // every menu entry.
+  for (const listener of mock.api.runtime.onInstalled.listeners) await listener();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(
+    mock.api.contextMenus.created.slice().sort(),
+    ["qtidm-all-links", "qtidm-link", "qtidm-selected-links"],
+    "onInstalled must create the context menu entries"
+  );
+}
+
+async function testNavigationRouting() {
+  const { context, mock } = navigationWorker();
+  const sessionRules = () => mock.api.declarativeNetRequest.sessionRules;
+  const settingsStore = (settings) => {
+    mock.api.storage.local.get = async () => ({ "qtidm-settings": settings });
+  };
+
+  await context.syncNavigationRules();
+  const redirects = () => sessionRules().filter((rule) => rule.action.type === "redirect");
+  const matches = (url) => redirects().some((rule) => new RegExp(rule.condition.regexFilter, "i").test(url));
+  const redirect = redirects()[0];
+  assert.ok(redirect, "Chrome must install a navigation redirect rule");
+  assert.equal(redirect.id, 5001, "the redirect rule ids must start at 5001");
+  assert.ok(redirects().length > 1, "the file types must be split over several rules");
+  assert.equal(
+    redirects().map((rule) => rule.id).join(","),
+    redirects().map((_, index) => 5001 + index).join(","),
+    "the redirect rule ids must be contiguous"
+  );
+  for (const rule of redirects()) {
+    assert.equal(rule.action.type, "redirect");
+    assert.equal(
+      rule.action.redirect.regexSubstitution,
+      "chrome-extension://qtidm-test-extension/handoff.html?src=\\0",
+      "the redirect must pass the original URL to the handoff page"
+    );
+    assert.equal(rule.condition.resourceTypes.join(","), "main_frame,sub_frame");
+    assert.equal(rule.condition.requestMethods.join(","), "get");
+    assert.equal(rule.condition.isUrlFilterCaseSensitive, false);
+    // Chrome skips a rule whose compiled regex needs more than 2KB.
+    assert.ok(
+      rule.condition.regexFilter.length < 512,
+      `a rule with a long pattern is skipped by Chrome: ${rule.condition.regexFilter}`
+    );
+  }
+
+  assert.ok(matches("https://example.test/file.zip"), "a file navigation must match");
+  assert.ok(matches("https://example.test/file.zip?token=a&b=2"), "a query must not stop the match");
+  assert.ok(matches("https://example.test/file.ISO"), "the match must ignore case");
+  assert.ok(matches("https://cdn.example.test/a/b/file.7z"), "a nested path must match");
+  assert.ok(matches("https://example.test/doc.pdf"), "a later group must still match");
+  assert.ok(matches("https://example.test/app.AppImage"), "the last group must still match");
+  assert.ok(!matches("https://example.test/page.html"), "a page must not match");
+  assert.ok(!matches("https://example.test/file.zip/inner.html"), "only the end of the URL counts");
+  assert.ok(!matches("https://example.test/clip.mp4"), "a video navigation plays inline and must not match");
+
+  // A routed navigation goes to qtIDM without a chrome.downloads call.
+  mock.calls.length = 0;
+  let reply = null;
+  await context.handleNavigationIntent(
+    { url: "https://example.test/file.zip" },
+    { tab: { id: 5, url: "https://example.test/page" } },
+    (answer) => { reply = answer; }
+  );
+  assert.equal(reply.handled, true);
+  assert.equal(reply.ok, true);
+  assert.equal(mock.nativeMessages.at(-1).downloads[0].url, "https://example.test/file.zip");
+  assert.deepEqual(
+    mock.calls.filter((call) => /^(?:pause|resume|cancel|removeFile|erase|download)$/.test(call)),
+    [],
+    "the navigation route must not touch chrome.downloads"
+  );
+
+  // A failed handoff gives the URL back and must not be routed again.
+  mock.failNativeAfterPrepare(new Error("qtIDM is not running"));
+  reply = null;
+  await context.handleNavigationIntent(
+    { url: "https://example.test/refused.iso" },
+    { tab: { id: 6 } },
+    (answer) => { reply = answer; }
+  );
+  assert.equal(reply.handled, false);
+  const allow = sessionRules().find((rule) => rule.action.type === "allow");
+  assert.ok(allow, "a declined navigation must get an allow rule");
+  assert.equal(allow.priority, 100);
+  assert.equal(allow.condition.urlFilter, "|https://example.test/refused.iso|");
+  assert.ok(allow.priority > redirect.priority, "the allow rule must win over the redirect rule");
+
+  // An excluded host is left to the browser and removed from the rule.
+  settingsStore({ interceptDownloads: true, excludedHosts: "example.test" });
+  await context.syncNavigationRules();
+  const scoped = sessionRules().find((rule) => rule.id === 5001);
+  assert.ok(scoped, "the rule must stay for hosts that are not excluded");
+  assert.equal(scoped.condition.excludedRequestDomains.join(","), "example.test",
+    "an excluded host must be kept out of the rule");
+  reply = null;
+  await context.handleNavigationIntent(
+    { url: "https://example.test/again.zip" },
+    { tab: { id: 7 } },
+    (answer) => { reply = answer; }
+  );
+  assert.equal(reply.handled, false);
+  assert.equal(reply.reason, "excluded");
+
+  // Switching the route off removes the rule.
+  settingsStore({ interceptNavigations: false });
+  await context.syncNavigationRules();
+  assert.equal(redirects().length, 0, "the switch must remove every redirect rule");
+
+  // Pausing interception also removes it.
+  settingsStore({ interceptNavigations: true, pauseInterception: true });
+  await context.syncNavigationRules();
+  assert.equal(redirects().length, 0, "pause must remove every redirect rule");
+  settingsStore({});
+  await context.syncNavigationRules();
+  assert.ok(redirects().length > 1, "the rules must come back when routes are on");
+}
+
+function handoffPage(search, respond, sharedStore) {
+  const replaced = [];
+  const sent = [];
+  const store = sharedStore || new Map();
+  const nodes = {
+    state: { textContent: "", classList: { toggle() {} } },
+    detail: { textContent: "" }
+  };
+  const context = {
+    chrome: { runtime: { async sendMessage(message) { sent.push(message); return respond(message); } } },
+    location: { search, replace(url) { replaced.push(url); } },
+    sessionStorage: {
+      getItem(key) { return store.has(key) ? store.get(key) : null; },
+      setItem(key, value) { store.set(key, value); }
+    },
+    document: { getElementById(id) { return nodes[id] || null; } },
+    URL,
+    JSON,
+    Date,
+    Number,
+    Object,
+    decodeURIComponent
+  };
+  vm.createContext(context);
+  vm.runInContext(
+    fs.readFileSync(path.join(ROOT, "browser/chrome/handoff.js"), "utf8"),
+    context,
+    { filename: "browser/chrome/handoff.js" }
+  );
+  return new Promise((resolve) => setTimeout(() => resolve({ replaced, sent, nodes, context }), 20));
+}
+
+async function testHandoffPage() {
+  const url = "https://example.test/file.zip?token=a&b=2";
+
+  const accepted = await handoffPage(`?src=${url}`, async () => ({ ok: true, handled: true }));
+  assert.equal(accepted.sent[0].type, "navigationIntent");
+  assert.equal(accepted.sent[0].url, url, "the handoff page must keep the whole URL, query included");
+  assert.deepEqual(accepted.replaced, [], "an accepted navigation must not go back to the browser");
+  assert.equal(accepted.nodes.state.textContent, "Sent to qtIDM");
+
+  const declined = await handoffPage(`?src=${url}`, async () => ({ ok: true, handled: false, reason: "excluded" }));
+  assert.deepEqual(declined.replaced, [url], "a declined navigation must return to the browser");
+
+  const failed = await handoffPage(`?src=${url}`, async () => { throw new Error("worker is gone"); });
+  assert.ok(failed.sent.some((message) => message.type === "allowNavigation"),
+    "a dead worker must still allow the URL through");
+  assert.deepEqual(failed.replaced, [url]);
+
+  // The same URL reaching the page twice in this tab is never routed twice.
+  const store = new Map();
+  await handoffPage(`?src=${url}`, async () => ({ ok: true, handled: true }), store);
+  const looped = await handoffPage(`?src=${url}`, async () => ({ ok: true, handled: true }), store);
+  assert.ok(!looped.sent.some((message) => message.type === "navigationIntent"),
+    "a repeated handoff must not be routed again");
+  assert.deepEqual(looped.replaced, [url]);
+}
+
+// Firefox Manifest V2 can ignore world: "MAIN". The page hook then runs in the
+// isolated world, must not mark the document, and the bridge must inject it
+// once, inline, from the same file.
+async function testInlineHookFallback(relativePath) {
+  const state = { requests: 0, scripts: [], attributes: new Map(), posts: [] };
+  const docEl = {
+    nodeType: 1,
+    tagName: "HTML",
+    getAttribute(name) { return state.attributes.has(name) ? state.attributes.get(name) : null; },
+    setAttribute(name, value) { state.attributes.set(name, String(value)); },
+    appendChild(node) { state.scripts.push(node); return node; },
+    removeChild() {},
+    addEventListener() {}
+  };
+  const context = {
+    document: {
+      documentElement: docEl,
+      head: docEl,
+      body: docEl,
+      readyState: "complete",
+      title: "Page",
+      addEventListener() {},
+      createElement(tag) { return { tagName: String(tag).toUpperCase(), textContent: "", remove() {} }; }
+    },
+    location: { href: "https://app.example.test/watch" },
+    URL,
+    MutationObserver: class { observe() {} },
+    addEventListener() {},
+    setTimeout,
+    clearTimeout,
+    postMessage(data) { state.posts.push(data); },
+    chrome: {
+      runtime: {
+        async sendMessage(message) {
+          if (message?.type === "getPageHookSource") {
+            state.requests += 1;
+            return { ok: true, source: "const closingTag = \"</script>\";window.__qtidmInlineHook = true;" };
+          }
+          return { ok: true };
+        },
+        onMessage: { addListener() {} }
+      },
+      storage: { onChanged: { addListener() {} } }
+    }
+  };
+  context.window = context;
+  context.globalThis = context;
+  vm.createContext(context);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, relativePath), "utf8"), context, { filename: relativePath });
+  await new Promise((resolve) => setTimeout(resolve, 90));
+
+  assert.equal(state.requests, 1, `${relativePath} must ask for the page hook source once`);
+  assert.equal(state.scripts.length, 1, `${relativePath} must inject the page hook inline once`);
+  const injectedText = state.scripts[0].textContent;
+  assert.ok(injectedText.includes("window.__qtidmInlineHook = true;"),
+    `${relativePath} must inject the source the background returned`);
+  assert.ok(!/<\/script/i.test(injectedText),
+    `${relativePath} must not leave a \"</script\" in the injected text`);
+  assert.ok(injectedText.includes("<\\/script>"),
+    `${relativePath} must escape \"</script\" in the injected text`);
+
+  // The same file must stay inert when the browser runs it in the isolated world.
+  const isolated = {
+    wrappedJSObject: {},
+    document: { documentElement: docEl },
+    location: { href: "https://app.example.test/watch" },
+    postMessage(data) { state.posts.push(data); },
+    setTimeout,
+    addEventListener() {}
+  };
+  isolated.window = isolated;
+  isolated.globalThis = isolated;
+  state.attributes.clear();
+  vm.createContext(isolated);
+  vm.runInContext(pageHookSource(relativePath.replace("content_bridge.js", "page_hook.js")), isolated,
+    { filename: `${relativePath}#page-hook-isolated` });
+  assert.equal(state.attributes.get("data-qtidm-hook"), undefined,
+    `${relativePath.replace("content_bridge.js", "page_hook.js")} must not mark the document from the isolated world`);
+  assert.ok(!state.posts.some((data) => data?.type === "pageHookReady"),
+    `${relativePath.replace("content_bridge.js", "page_hook.js")} must not report ready from the isolated world`);
+}
+
 Promise.all([
   testVariant("browser/chrome/service_worker.js", "chrome"),
   testVariant("browser/firefox/background.js", "browser"),
+  testNavigationRouting(),
+  testInstallStateReset(),
+  testHandoffPage(),
+  testDownloadGate("browser/chrome/service_worker.js", "chrome"),
+  testDownloadGate("browser/firefox/background.js", "browser"),
   testContentBridge("browser/chrome/content_bridge.js"),
   testContentBridge("browser/firefox/content_bridge.js"),
   testShadowDomTraversal("browser/chrome/content_bridge.js"),
@@ -2093,6 +2992,8 @@ Promise.all([
   testCrossOriginIframeBridge("browser/chrome/content_bridge.js"),
   testCrossOriginIframeBridge("browser/firefox/content_bridge.js"),
   testServiceWorkerStreamPuller("browser/chrome/content_bridge.js"),
+  testInlineHookFallback("browser/chrome/content_bridge.js"),
+  testInlineHookFallback("browser/firefox/content_bridge.js"),
   testServiceWorkerStreamPuller("browser/firefox/content_bridge.js")
 ]).catch((error) => {
   console.error(error);

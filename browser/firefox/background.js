@@ -1,4 +1,7 @@
 const hostName = "io.qtidm.native";
+// Native messaging protocol version. The native host rejects an unknown version
+// instead of silently misreading a request.
+const PROTOCOL_VERSION = 2;
 const mediaKey = (tabId) => `qtidm-media-${tabId}`;
 const settingsKey = "qtidm-settings";
 const captureStorage = browser.storage.session || browser.storage.local;
@@ -7,7 +10,6 @@ const requestHeadersByUrl = new Map();
 const responseFilenamesByUrl = new Map();
 const mediaWriteQueues = new Map();
 const modifierByTab = new Map();
-const restoredDownloads = new Map();
 let nativePort = null;
 let nativeSequence = 0;
 let swStreamSequence = 0;
@@ -16,15 +18,157 @@ const defaultSettings = {
   interceptDownloads: true,
   captureMedia: true,
   excludedHosts: "",
+  excludedPatterns: "",
   excludedExtensions: "",
   includedExtensions: "",
   minDownloadBytes: 0,
   pauseInterception: false,
-  bypassWhenModifier: true
+  bypassWhenModifier: true,
+  // Downloads that the response-level interceptor could not see (POST forms,
+  // blob URLs, downloads started without a response header) reach the download
+  // manager. This fallback cancels them and forwards them anyway. It is off by
+  // default because cancelling a browser download is not direct interception.
+  captureAfterStart: false
 };
 
+// ---------------------------------------------------------------------------
+// Download interception state.
+//
+// Firefox WebExtensions has no hook that runs before a download item exists.
+// Cancelling the network request in a blocking webRequest listener would pre-
+// vent the item, but it would also abort the navigation before qtIDM has agreed
+// to take the download, so a refused or slow request would lose the file. This
+// adapter therefore uses downloads.onCreated, cancels immediately and erases the
+// history record, and always replays the download through the browser when
+// qtIDM refuses it.
+//
+// State is scoped to one browser run with browser.storage.session (Firefox 115+),
+// so a session restore or an extension reload cannot revive old events.
+// ---------------------------------------------------------------------------
+const sessionStorage = browser.storage.session || browser.storage.local;
+const SESSION_KEY = "qtidm-session";
+const SEEN_KEY = "qtidm-seen";
+const OWN_KEY = "qtidm-own";
+const PENDING_KEY = "qtidm-pending";
+const MAX_SEEN_IDS = 500;
+const MAX_OWN_ENTRIES = 200;
+const OWN_URL_TTL_MS = 120000;
+const PENDING_TTL_MS = 120000;
+const HISTORY_MARGIN_MS = 2000;
+
+let sessionInfo = null;
+let stateLoaded = false;
+let stateLoadPromise = null;
+const seenIds = new Set();
+const ownIds = new Set();
+const ownUrls = new Map();
+const pendingUrls = new Map();
+// Synchronous claim for an event that is still being decided, so two events
+// for one download cannot both pass the asynchronous gate.
+const reservations = new Set();
+
+function downloadKey(url) {
+  try {
+    const parsed = new URL(String(url));
+    parsed.hash = "";
+    return parsed.href;
+  } catch (_) {
+    return String(url || "");
+  }
+}
+
+async function loadState() {
+  if (stateLoaded) return;
+  if (!stateLoadPromise) {
+    stateLoadPromise = (async () => {
+      const stored = await sessionStorage.get([SESSION_KEY, SEEN_KEY, OWN_KEY, PENDING_KEY]);
+      const now = Date.now();
+      let info = stored[SESSION_KEY];
+      if (!info || typeof info.startedAt !== "number") {
+        info = { id: `${now.toString(36)}-${Math.random().toString(36).slice(2, 10)}`, startedAt: now };
+        await sessionStorage.set({ [SESSION_KEY]: info });
+      }
+      sessionInfo = info;
+      for (const id of stored[SEEN_KEY] || []) seenIds.add(Number(id));
+      const own = stored[OWN_KEY] || {};
+      for (const id of own.ids || []) ownIds.add(Number(id));
+      for (const [key, expiresAt] of Object.entries(own.urls || {})) {
+        if (Number(expiresAt) > now) ownUrls.set(key, Number(expiresAt));
+      }
+      for (const [key, expiresAt] of Object.entries(stored[PENDING_KEY] || {})) {
+        if (Number(expiresAt) > now) pendingUrls.set(key, Number(expiresAt));
+      }
+      stateLoaded = true;
+    })();
+    stateLoadPromise.catch(() => { stateLoadPromise = null; });
+  }
+  return stateLoadPromise;
+}
+
+function pruneSet(values, limit) {
+  while (values.size > limit) values.delete(values.values().next().value);
+}
+
+async function persistSeen() {
+  pruneSet(seenIds, MAX_SEEN_IDS);
+  try { await sessionStorage.set({ [SEEN_KEY]: [...seenIds] }); } catch (_) {}
+}
+
+async function persistOwn() {
+  const now = Date.now();
+  for (const [key, expiresAt] of ownUrls) if (expiresAt <= now) ownUrls.delete(key);
+  pruneSet(ownIds, MAX_OWN_ENTRIES);
+  while (ownUrls.size > MAX_OWN_ENTRIES) ownUrls.delete(ownUrls.keys().next().value);
+  try {
+    await sessionStorage.set({ [OWN_KEY]: { ids: [...ownIds], urls: Object.fromEntries(ownUrls) } });
+  } catch (_) {}
+}
+
+async function persistPending() {
+  const now = Date.now();
+  for (const [key, expiresAt] of pendingUrls) if (expiresAt <= now) pendingUrls.delete(key);
+  try { await sessionStorage.set({ [PENDING_KEY]: Object.fromEntries(pendingUrls) }); } catch (_) {}
+}
+
+// Empty string: a new download this browser session may be intercepted.
+// Reason string: leave the item to the browser.
+async function downloadGateReason(item) {
+  if (!item || typeof item.id !== "number") return "invalid-item";
+  const url = item.finalUrl || item.url || "";
+  if (!/^https?:/i.test(url)) return "unsupported-scheme";
+  if (item.byExtensionId && item.byExtensionId === browser.runtime.id) return "own-download";
+  // Firefox also reports the recorded state of a restored item.
+  if (typeof item.state === "string" && item.state !== "in_progress") return "not-in-progress";
+  // A restored item also keeps the reason it stopped, while a download that is
+  // starting now has no error yet. This is a second, independent signal.
+  if (typeof item.error === "string" && item.error) return "restored-error";
+  await loadState();
+  if (ownIds.has(item.id)) return "own-download";
+  const key = downloadKey(url);
+  const ownUntil = ownUrls.get(key);
+  if (ownUntil) {
+    if (ownUntil > Date.now()) return "own-restore";
+    ownUrls.delete(key);
+  }
+  if (seenIds.has(item.id)) return "already-handled";
+  const startTime = Number(item.startTime);
+  if (Number.isFinite(startTime) && startTime > 0
+      && startTime < sessionInfo.startedAt - HISTORY_MARGIN_MS) {
+    return "historical";
+  }
+  const pendingUntil = pendingUrls.get(key);
+  if (pendingUntil && pendingUntil > Date.now()) return "duplicate";
+  return "";
+}
+
+async function rememberHandled(item) {
+  await loadState();
+  seenIds.add(item.id);
+  await persistSeen();
+}
+
 function nativeRequest(message) {
-  if (typeof browser.runtime.connectNative !== "function") return browser.runtime.sendNativeMessage(hostName, message);
+  if (typeof browser.runtime.connectNative !== "function") return browser.runtime.sendNativeMessage(hostName, { protocol: PROTOCOL_VERSION, ...message });
   if (!nativePort) {
     nativePort = browser.runtime.connectNative(hostName);
     nativePort.onMessage.addListener((reply) => {
@@ -40,7 +184,7 @@ function nativeRequest(message) {
   return new Promise((resolve, reject) => {
     const id = ++nativeSequence;
     nativePending.set(id, { resolve, reject });
-    try { nativePort.postMessage({ ...message, id }); } catch (error) { nativePending.delete(id); reject(error); }
+    try { nativePort.postMessage({ protocol: PROTOCOL_VERSION, ...message, id }); } catch (error) { nativePending.delete(id); reject(error); }
   });
 }
 
@@ -50,6 +194,30 @@ async function settings() {
 
 function splitRules(value) {
   return String(value || "").split(/[\s,;]+/).map((item) => item.trim().toLowerCase()).filter(Boolean);
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function splitLines(value) {
+  return String(value || "").split(/\r?\n+/).map((item) => item.trim().toLowerCase()).filter(Boolean);
+}
+
+// Wildcard URL patterns: "*" matches any run of characters, and a bare
+// host/path such as "example.com/files/*" also matches every scheme.
+function matchesUrlPattern(url, patterns) {
+  const target = String(url || "").toLowerCase();
+  return splitLines(patterns).some((rule) => {
+    if (!rule) return false;
+    const pattern = rule.includes("://") ? rule : `*://${rule}`;
+    const source = pattern.split("*").map(escapeRegExp).join(".*");
+    try {
+      return new RegExp(`^${source}$`).test(target);
+    } catch (_) {
+      return false;
+    }
+  });
 }
 
 function isExcluded(url, value) {
@@ -70,7 +238,8 @@ function isExcluded(url, value) {
     });
     const extension = pathnameForExt.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] || "";
     return Boolean(hostMatch || (extension && splitRules(value.excludedExtensions)
-      .map((item) => item.replace(/^\./, "")).includes(extension)));
+      .map((item) => item.replace(/^\./, "")).includes(extension))
+      || matchesUrlPattern(url, value.excludedPatterns));
   } catch (_) {
     return false;
   }
@@ -95,17 +264,6 @@ function shouldIntercept(item, value) {
   if (included.length && (!extension || !included.includes(extension))) return false;
   const total = Number(item.totalBytes ?? item.fileSize ?? -1);
   return !(Number(value.minDownloadBytes) > 0 && total >= 0 && total < Number(value.minDownloadBytes));
-}
-
-function markRestoredDownload(url) {
-  restoredDownloads.set(url, Date.now() + 10000);
-}
-
-function consumeRestoredDownload(url) {
-  const expiresAt = restoredDownloads.get(url);
-  if (!expiresAt) return false;
-  restoredDownloads.delete(url);
-  return expiresAt >= Date.now();
 }
 
 function forwardedRequestHeaders(details) {
@@ -805,8 +963,18 @@ async function makeDownloadEntry(url, tab, referrer = "", capturedHeaders = {}, 
   };
 }
 
-async function sendToHost(url, tab, referrer = "", capturedHeaders = {}, mediaTypeHint = "", suggestedFilename = "", method = "", body = "", initialUrl = "", mimeType = "") {
-  const response = await nativeRequest({ downloads: [await makeDownloadEntry(url, tab, referrer, capturedHeaders, mediaTypeHint, suggestedFilename, method, body, initialUrl, mimeType)] });
+async function sendToHost(url, tab, referrer = "", capturedHeaders = {}, mediaTypeHint = "", suggestedFilename = "", method = "", body = "", initialUrl = "", mimeType = "", requestId = "") {
+  const entry = await makeDownloadEntry(url, tab, referrer, capturedHeaders, mediaTypeHint, suggestedFilename, method, body, initialUrl, mimeType);
+  // The request identifier lets the native host recognise a request it already
+  // applied, for example when the background page was reloaded before the reply
+  // arrived and the browser delivered the event again.
+  if (requestId) entry.requestId = requestId;
+  const response = await nativeRequest({ requestId: requestId || undefined, downloads: [entry] });
+  if (response && response.ok && response.duplicate === true) return;
+  if (response && response.ok && response.accepted === false) {
+    // The host answered, so this is a refusal from qtIDM, not a lost reply.
+    throw new Error(response.message || "qtIDM did not accept the download request. It may have been cancelled, or another request was open.");
+  }
   if (!response || !response.ok || response.accepted !== true) {
     throw new Error(response && response.message ? response.message : "The qtIDM native host did not acknowledge the request.");
   }
@@ -910,6 +1078,34 @@ async function pullServiceWorkerStream(tabId, url, suggestedFilename = "", frame
   }
 }
 
+// A download intent taken from a page click. The content script stopped the
+// click before the browser could act, so this is the only place the download
+// exists. If qtIDM declines, the download is replayed in the browser.
+async function handleDownloadIntent(message, sender, sendResponse) {
+  const url = typeof message.url === "string" ? message.url.trim() : "";
+  if (!/^https?:/i.test(url)) {
+    sendResponse({ ok: false, message: "Only HTTP and HTTPS downloads can be sent to qtIDM." });
+    return;
+  }
+  const tab = sender?.tab || null;
+  const value = await settings();
+  const allowed = value.interceptDownloads && !value.pauseInterception && !isExcluded(url, value);
+  if (!allowed) {
+    await restoreBrowserDownload({ id: -1, url }, {}).catch(() => {});
+    sendResponse({ ok: true, fallback: "excluded" });
+    return;
+  }
+  try {
+    await prepareBrowserDownload(url);
+    await sendToHost(url, tab, firstHttpUrl(sender?.url, tab?.url), {}, "", String(message.filename || ""), "", "", "", "");
+    sendResponse({ ok: true });
+  } catch (error) {
+    await restoreBrowserDownload({ id: -1, url }, {}).catch(() => {});
+    showError(error.message);
+    sendResponse({ ok: false, fallback: "browser", message: error.message });
+  }
+}
+
 async function sendBatchToHost(urls, tab, referrer = "") {
   const uniqueUrls = [...new Set((urls || []).filter((url) => /^(?:https?|ftp):/i.test(url)))].slice(0, 100);
   if (!uniqueUrls.length) {
@@ -938,17 +1134,83 @@ browser.contextMenus.onClicked.addListener((info, tab) => {
   }
 });
 
+// Remove the browser's own record of a download qtIDM has taken over.
+//
+// Firefox specifics, both taken from the implementation in
+// toolkit/components/extensions/parent/ext-downloads.js:
+//  * downloads.erase() calls DownloadList.remove(), which only unlinks the item
+//    from the downloads list. It does not stop the transfer, so cancel() must
+//    run first.
+//  * downloads.removeFile() throws for any download whose state is not
+//    "complete" ("Cannot remove incomplete download id"), and cancel() already
+//    drops the partial data, so it is not used here.
+async function eraseBrowserEntry(id) {
+  await browser.downloads.erase({ id }).catch(() => {});
+  // A cancelled item can still be listed for one update cycle. Remove it again
+  // when it is still there, so a cancelled entry does not stay in the panel.
+  try {
+    const remaining = await browser.downloads.search({ id });
+    if (Array.isArray(remaining) && remaining.length) {
+      await browser.downloads.erase({ id }).catch(() => {});
+    }
+  } catch (_) {}
+}
+
+// Give a download back to the browser when qtIDM refused it or the native host
+// failed. The marker is persisted before the item exists, because creating it
+// fires onCreated and that event may reach a reloaded background page.
+async function restoreBrowserDownload(item, request) {
+  const url = item.url || item.finalUrl || "";
+  if (!/^https?:/i.test(url)) return undefined;
+  await loadState();
+  // Mark both the original and the final URL: the replayed item starts at the
+  // original address and only gains finalUrl after its own redirects, so one
+  // key alone would let the replay through the gate and loop.
+  const keys = new Set([downloadKey(url), downloadKey(item.url || url), downloadKey(item.finalUrl || url)]);
+  const expiresAt = Date.now() + OWN_URL_TTL_MS;
+  for (const key of keys) ownUrls.set(key, expiresAt);
+  if (typeof item.id === "number" && item.id > 0) ownIds.add(item.id);
+  await persistOwn();
+  const options = { url, saveAs: false };
+  if (request?.method === "POST" && request.body) {
+    options.method = "POST";
+    options.body = request.body;
+  }
+  try {
+    const restoredId = await browser.downloads.download(options);
+    if (typeof restoredId === "number") {
+      ownIds.add(restoredId);
+      await persistOwn();
+    }
+    return restoredId;
+  } catch (error) {
+    for (const key of keys) ownUrls.delete(key);
+    await persistOwn();
+    throw error;
+  }
+}
+
 async function redirectBrowserDownload(item, url) {
-  let paused = false;
-  let removed = false;
+  await loadState();
   const request = recentRequestInfo(url);
   const initialUrl = (item.url && item.url !== url) ? item.url : "";
+  // Ask the native host to start qtIDM before the browser download is
+  // destroyed. When qtIDM cannot start, the browser keeps its download.
+  const prepared = await prepareBrowserDownload(url);
+  // Cancel, never pause. A paused item survives a browser restart and is
+  // reported through onCreated again, which is how suppressed downloads came
+  // back as new prompts. A cancelled item stays cancelled.
+  let cancelled = false;
   try {
-    await browser.downloads.pause(item.id);
-    paused = true;
+    await browser.downloads.cancel(item.id);
+    cancelled = true;
   } catch (_) {
-    // Very small downloads can finish before the pause request reaches Firefox.
+    // A very small download can finish before the cancel request arrives.
   }
+  // Erase the history record straight away. cancel() alone leaves a cancelled
+  // entry in the Firefox download list, and a reload between the two calls
+  // would leave it for good.
+  if (prepared) await eraseBrowserEntry(item.id);
 
   try {
     if (typeof item.tabId === "number" && item.tabId >= 0 && typeof browser.tabs?.sendMessage === "function") {
@@ -959,58 +1221,152 @@ async function redirectBrowserDownload(item, url) {
         typeof item.frameId === "number" ? item.frameId : 0
       );
       if (swResult.handled) {
-        await browser.downloads.cancel(item.id).catch(() => {});
-        await browser.downloads.removeFile(item.id).catch(() => {});
-        await browser.downloads.erase({ id: item.id }).catch(() => {});
         return;
       }
     }
-    const prepared = await prepareBrowserDownload(url);
-    if (prepared) {
-      await browser.downloads.cancel(item.id);
-      await browser.downloads.removeFile(item.id).catch(() => {});
-      await browser.downloads.erase({ id: item.id });
-      removed = true;
-    }
+    const requestId = `${sessionInfo?.id || "session"}:${item.id}:${Math.round(Number(item.startTime) || 0)}`;
     await sendToHost(
-      url, null, item.referrer || "", {}, "", browserSuggestedFilename(item.filename, url, item.mime || ""), request.method, request.body, initialUrl, item.mime || ""
+      url, null, item.referrer || "", {}, "", browserSuggestedFilename(item.filename, url, item.mime || ""),
+      request.method, request.body, initialUrl, item.mime || "", requestId
     );
-    if (!prepared) {
-      await browser.downloads.cancel(item.id).catch(() => {});
-      await browser.downloads.removeFile(item.id).catch(() => {});
-      await browser.downloads.erase({ id: item.id });
-    }
   } catch (error) {
-    if (removed) {
-      const restore = { url: item.url || url };
-      if (request.method === "POST") { restore.method = "POST"; restore.body = request.body; }
-      markRestoredDownload(restore.url);
-      await browser.downloads.download(restore).catch(() => {
-        restoredDownloads.delete(restore.url);
-      });
-    } else if (paused) {
-      await browser.downloads.resume(item.id).catch(() => {});
-    }
+    // The download is already cancelled; without this the file would be lost.
+    if (cancelled) await restoreBrowserDownload(item, request).catch(() => {});
     throw error;
   }
+}
 
+async function handleBrowserDownloadCreated(item) {
+  const url = item?.finalUrl || item?.url || "";
+  const id = item?.id;
+  if (!url || typeof id !== "number" || reservations.has(id)) return;
+  // Claim the id synchronously: two events for one download can be queued in
+  // the same task, and an await would let both past the gate.
+  reservations.add(id);
+  try {
+    // The response-level interceptor stops a download before it exists. This
+    // listener sees only the downloads that interceptor could not predict, so
+    // it is an opt-in fallback, not the primary path.
+    const value = await settings();
+    if (!value.captureAfterStart) return;
+    // The gate is the only place that decides whether this event is a new
+    // download of this browser session. Restored history, our own replays and
+    // repeated events stop here.
+    const reason = await downloadGateReason(item);
+    if (reason) return;
+    await rememberHandled(item);
+    if (!shouldIntercept(item, value)) return;
+    const key = downloadKey(url);
+    pendingUrls.set(key, Date.now() + PENDING_TTL_MS);
+    await persistPending();
+    try {
+      await redirectBrowserDownload(item, url);
+    } finally {
+      pendingUrls.delete(key);
+      await persistPending();
+    }
+  } finally {
+    reservations.delete(id);
+  }
 }
 
 browser.downloads.onCreated.addListener((item) => {
-  const url = item.finalUrl || item.url;
-  // Some browser versions omit byExtensionId for downloads created by an
-  // extension background worker. The one-shot marker also prevents a restored
-  // browser download from being intercepted in an endless loop.
-  if (!url || consumeRestoredDownload(item.url || url)
-      || item.byExtensionId === browser.runtime.id || !/^https?:/i.test(url)) {
-    return;
-  }
-  settings()
-    .then((value) => shouldIntercept(item, value)
-      ? redirectBrowserDownload(item, url)
-      : undefined)
+  handleBrowserDownloadCreated(item)
     .catch((error) => showError(`Could not redirect the browser download: ${error.message}`));
 });
+
+// ---------------------------------------------------------------------------
+// Direct pre-download interception (Firefox only).
+//
+// Firefox lets an extension answer a response with {cancel: true} from a
+// blocking webRequest listener. The response never reaches the download
+// service, so no Download object is created, no history row is written, and the
+// tab stays on its page. Chrome MV3 allows "webRequestBlocking" only for
+// policy-installed extensions, so this is the only direct path in the project.
+//
+// The listener must answer synchronously, so it reads a cached copy of the
+// settings that is refreshed at startup and on every settings change.
+// ---------------------------------------------------------------------------
+let blockingSettings = { ...defaultSettings };
+let blockingSettingsReady = false;
+
+async function refreshBlockingSettings() {
+  blockingSettings = await settings();
+  blockingSettingsReady = true;
+}
+
+function stableHash(value) {
+  let hash = 0x811c9dc5;
+  const text = String(value);
+  for (let index = 0; index < text.length; index++) {
+    hash ^= text.charCodeAt(index);
+    hash = (hash * 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+function attachmentDisposition(headers) {
+  const value = (headers || [])
+    .find((header) => String(header.name || "").toLowerCase() === "content-disposition")?.value || "";
+  return /^\s*attachment/i.test(String(value)) ? String(value) : "";
+}
+
+// The response is already cancelled when this runs, so the browser replay is
+// the only way back if qtIDM refuses the download.
+async function interceptBeforeDownload(details) {
+  const url = details.url;
+  const filename = responseFilename({ responseHeaders: details.responseHeaders });
+  const tab = (typeof details.tabId === "number" && details.tabId >= 0)
+    ? await browser.tabs.get(details.tabId).catch(() => null)
+    : null;
+  const requestId = `${sessionInfo?.id || "session"}:pre:${stableHash(url)}:${Math.round(Number(details.timeStamp) || Date.now())}`;
+  try {
+    await sendToHost(
+      url, tab, firstHttpUrl(details.originUrl, details.documentUrl, tab?.url), {}, "",
+      filename, "", "", "", "", requestId
+    );
+  } catch (error) {
+    await restoreBrowserDownload({ id: -1, url }, {}).catch(() => {});
+    showError(`Could not hand the download to qtIDM: ${error.message}`);
+  }
+}
+
+// Load the persisted state before the listener can run, so a download replayed
+// by this extension is always recognised as its own.
+loadState().catch(() => {});
+refreshBlockingSettings().catch(() => {});
+if (browser.storage?.onChanged) {
+  browser.storage.onChanged.addListener((changes, area) => {
+    if (!changes || (area !== "local" && area !== "session")) return;
+    if (Object.prototype.hasOwnProperty.call(changes, settingsKey)) {
+      refreshBlockingSettings().catch(() => {});
+    }
+  });
+}
+
+browser.webRequest.onHeadersReceived.addListener(
+  (details) => {
+    if (!blockingSettingsReady) return undefined;
+    // A GET navigation answered with Content-Disposition: attachment is the
+    // download case Firefox shows before any item exists. POST bodies and
+    // blob: URLs cannot be reproduced here, so they keep the opt-in fallback.
+    if (details.method !== "GET" || details.type !== "main_frame") return undefined;
+    if (!blockingSettings.interceptDownloads || blockingSettings.pauseInterception) return undefined;
+    if (!attachmentDisposition(details.responseHeaders)) return undefined;
+    if (isExcluded(details.url, blockingSettings)) return undefined;
+    const key = downloadKey(details.url);
+    const ownUntil = ownUrls.get(key);
+    if (ownUntil) {
+      if (ownUntil > Date.now()) return undefined;
+      ownUrls.delete(key);
+    }
+    interceptBeforeDownload(details).catch(() => {});
+    // The download never reaches the browser's download manager.
+    return { cancel: true };
+  },
+  { urls: ["<all_urls>"], types: ["main_frame"] },
+  ["blocking", "responseHeaders"]
+);
 
 browser.webRequest.onBeforeRequest.addListener(
   (details) => {
@@ -1051,7 +1407,31 @@ browser.webRequest.onHeadersReceived.addListener(
   ["responseHeaders"]
 );
 
+// Read once: content_bridge.js asks for it only when the browser ignored
+// world: "MAIN" and the page hook has to run as an inline script.
+let pageHookSource = "";
+async function getPageHookSource() {
+  if (pageHookSource) return pageHookSource;
+  const response = await fetch(browser.runtime.getURL("page_hook.js"));
+  if (!response.ok) throw new Error(`Cannot read page_hook.js: HTTP ${response.status}.`);
+  pageHookSource = await response.text();
+  return pageHookSource;
+}
+
 browser.runtime.onMessage.addListener(async (message, sender) => {
+  if (message.type === "getPageHookSource") {
+    try {
+      return { ok: true, source: await getPageHookSource() };
+    } catch (error) {
+      return { ok: false, message: error.message };
+    }
+  }
+  if (message.type === "downloadIntent") {
+    // This listener answers with a promise, so adapt the callback form.
+    let reply = { ok: false };
+    await handleDownloadIntent(message, sender, (response) => { reply = response; });
+    return reply;
+  }
   if (message.type === "modifierState") {
     if (sender.tab?.id >= 0) modifierByTab.set(sender.tab.id, !!message.active);
     return { ok: true };
